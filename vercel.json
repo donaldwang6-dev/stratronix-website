@@ -263,16 +263,6 @@
       "statusCode": 301
     },
     {
-      "source": "/en/privacy-policy",
-      "destination": "/privacy-policy",
-      "statusCode": 301
-    },
-    {
-      "source": "/zh/privacy-policy",
-      "destination": "/privacy-policy",
-      "statusCode": 301
-    },
-    {
       "source": "/privacypolicy.html",
       "destination": "/privacy-policy",
       "statusCode": 301
@@ -294,16 +284,6 @@
     },
     {
       "source": "/legal/terms-of-service",
-      "destination": "/terms-of-service",
-      "statusCode": 301
-    },
-    {
-      "source": "/en/terms-of-service",
-      "destination": "/terms-of-service",
-      "statusCode": 301
-    },
-    {
-      "source": "/zh/terms-of-service",
       "destination": "/terms-of-service",
       "statusCode": 301
     },
