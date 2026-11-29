@@ -226,6 +226,91 @@
       "source": "/ru/blog",
       "destination": "/en/blog/",
       "statusCode": 301
+    },
+    {
+      "source": "/privacy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/privacy.html",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/privacypolicy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/Privacy-Policy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/Privacy-Policy.html",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/legal/privacy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/legal/privacy-policy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/en/privacy-policy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/zh/privacy-policy",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/privacypolicy.html",
+      "destination": "/privacy-policy",
+      "statusCode": 301
+    },
+    {
+      "source": "/terms",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/terms.html",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/legal/terms",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/legal/terms-of-service",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/en/terms-of-service",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/zh/terms-of-service",
+      "destination": "/terms-of-service",
+      "statusCode": 301
+    },
+    {
+      "source": "/termsofservice",
+      "destination": "/terms-of-service",
+      "statusCode": 301
     }
   ],
   "headers": [
