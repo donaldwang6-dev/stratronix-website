@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# STA-100 Harness 命令行入口
+#   hctl status | check | health | logs | collect | report | selftest | reseal | version
+#   hctl flywheel record | lookup | promote | stats | capture   （V2.0 飞轮学习机制 · 零模型调用）
+set -uo pipefail
+
+SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(dirname "$SELF_PATH")"
+ROOT_DIR="$(dirname "$SELF_DIR")"
+# shellcheck source=/dev/null
+source "$ROOT_DIR/conf/harness.conf"
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  version)
+    echo "${HARNESS_NAME} ${HARNESS_VERSION}"
+    ;;
+  check)
+    exec "$SELF_DIR/preflight.sh"
+    ;;
+  health)
+    exec "$SELF_DIR/healthcheck.sh"
+    ;;
+  collect)
+    exec "$SELF_DIR/collect.sh"
+    ;;
+  status)
+    if [ -f "$STATE_DIR/health.json" ]; then
+      python3 - "$STATE_DIR/health.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))
+print(f"status   : {h['status']}")
+print(f"reasons  : {', '.join(h['reasons'])}")
+print(f"service  : {h['service']['name']} = {h['service']['state']}")
+m = h["metrics"]
+print(f"window   : errors={m['errors_5min']} empty={m['empty_reply_5min']} timeouts={m['timeouts_5min']}（观察窗口 15 分钟）")
+print(f"resource : disk={m['disk_avail_mb']}MB mem={m['mem_avail_mb']}MB")
+print(f"checked  : {h['ts']}")
+PY
+    else
+      echo "尚未生成健康数据，先执行： sudo hctl health"
+      exit 1
+    fi
+    ;;
+  logs)
+    n="${1:-50}"
+    journalctl --user -u "$TARGET_SERVICE" -n "$n" --no-pager 2>/dev/null || \
+      tail -n "$n" "${LOG_DIR}/healthcheck.out" 2>/dev/null || echo "无日志"
+    ;;
+  report)
+    python3 - "$LOG_DIR/health.ndjson" <<'PY'
+import json, sys, collections
+path = sys.argv[1]
+rows = []
+try:
+    for line in open(path, encoding="utf-8"):
+        try: rows.append(json.loads(line))
+        except Exception: pass
+except FileNotFoundError:
+    print("暂无历史数据"); raise SystemExit(0)
+rows = rows[-288:]  # 约 24 小时（5 分钟一条）
+cnt = collections.Counter(r["status"] for r in rows)
+reasons = collections.Counter(x for r in rows for x in r.get("reasons", []) if x != "none")
+restarts = sum(1 for r in rows if r.get("action", {}).get("restarted") == "true")
+print(f"样本      : {len(rows)} 条（最近约 24 小时）")
+print(f"状态分布  : ok={cnt['ok']} degraded={cnt['degraded']} critical={cnt['critical']} unknown={cnt['unknown']}")
+print(f"自动重启  : {restarts} 次")
+if reasons:
+    print("主要诱因  :")
+    for k, v in reasons.most_common(6):
+        print(f"  - {k} × {v}")
+PY
+    ;;
+  selftest)
+    exec "$ROOT_DIR/tests/selftest.sh"
+    ;;
+  flywheel)
+    # 飞轮学习机制（V2.0）：引擎 = lib/flywheel.py，纯 python3，0 模型调用。
+    sub="${1:-}"
+    if [ -z "$sub" ]; then
+      python3 "$ROOT_DIR/lib/flywheel.py" --help
+      exit 0
+    fi
+    shift || true
+    exec python3 "$ROOT_DIR/lib/flywheel.py" "$sub" "$@"
+    ;;
+  reseal)
+    echo "基线锁已于 2026-12-08 退役（harness 不再维护 SOUL.md/AGENTS.md/openclaw.json 哈希锁）。"
+    echo "当前基线漂移守卫：workspace scripts/baseline_drift_guard.py（只记录漂移，不阻断启动）。"
+    echo "查看漂移： python3 ~/.openclaw/workspace/scripts/baseline_drift_guard.py --dry-run"
+    ;;
+  *)
+    cat <<EOF
+用法: hctl <command>
+
+  status     查看最近一次健康结论
+  check      启动前预检（基线/配置/资源/服务）
+  health     立即执行一次健康检查（含自愈）
+  logs [n]   查看主服务最近 n 行日志
+  collect    生成诊断包（售后取证）
+  report     汇总最近 24 小时健康分布
+  selftest   离线自测（不依赖主服务）
+  reseal     已退役（基线锁移除，漂移守卫见 workspace scripts/baseline_drift_guard.py）
+  version    版本信息
+
+  flywheel <子命令>            飞轮学习机制（V2.0 · 零模型调用）
+    record  记一条经验（--from-json / --dry-run）
+    lookup  开工前查经验（≤1500 字精简清单）
+    promote <id>  生成规则层草稿（人工确认后才落 company/rules/）
+    stats   复发次数 / 待复盘 / 90 天未复现归档建议
+    capture 自动捕获 guard/repair/health/circuit 四路来源（--dry-run）
+EOF
+    exit 1
+    ;;
+esac

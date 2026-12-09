@@ -1,0 +1,12 @@
+[Unit]
+Description=STA-100 Harness preflight (baseline / config / resource gate)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=@ROOT@/bin/preflight.sh
+TimeoutStartSec=120
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

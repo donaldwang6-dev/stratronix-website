@@ -1,0 +1,8 @@
+[Unit]
+Description=STA-100 Harness health check (bounded self-healing)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=@ROOT@/bin/healthcheck.sh
+TimeoutStartSec=120
