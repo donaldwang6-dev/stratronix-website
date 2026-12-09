@@ -208,6 +208,9 @@ write("sess_lane", [("user", now - 800, "", "lane timeout 撞上限了"),
                      ("assistant", now - 790, "endTurn", "重试"),
                      ("user", now - 700, "", "又 lane timeout 了")])
 write("sess_warn", [("assistant", now - 1600, "toolUse", "长活进行中")])
+# 2026-12-09 环路熔断 fixture：fastpath 自己派出去的子会话（首条用户消息带外迁触发文案）
+write("sess_fp_self", [("user", now - 600, "",
+                        "【STA-100 fastpath 长活外迁】\n原会话：sess_x\n触发：WAITING_REPLY")])
 # 把 fixture 文件的 mtime 对齐到假想“现在”，否则会被扫描窗口（按 mtime 过滤）排除
 for name in os.listdir(sdir):
     if name.endswith(".jsonl"):
@@ -215,7 +218,7 @@ for name in os.listdir(sdir):
 print("fixture ok")
 PY
 then
-  pass "离线 fixture 生成（6 个会话）"
+  pass "离线 fixture 生成（7 个会话）"
 else
   fail "离线 fixture 生成失败"
 fi
@@ -377,6 +380,34 @@ then
   pass "route 方案含 ≤1500 超时上限 / isolated / 产物落盘路径"
 else
   fail "route 方案不合规"
+fi
+
+# 9.12b 环路熔断（2026-12-09）：fastpath 自身会话不再二次外迁
+if python3 - "$FPAGENTS" "$FPNOW" "$ROOT_DIR/lib" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[3])
+import fastpath
+agents, now, lib = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+conf = fastpath.load_conf()
+sessions = fastpath.probe_sessions(conf=conf, now=now, agents_root=agents)
+fp = [s for s in sessions if s["session_id"] == "sess_fp_self"]
+if not fp:
+    print("fixture 会话未探到"); sys.exit(1)
+if not fp[0].get("is_fastpath"):
+    print("未标记 is_fastpath"); sys.exit(1)
+if not fastpath.session_is_fastpath("sess_fp_self", "main", agents):
+    print("session_is_fastpath 判定失败"); sys.exit(1)
+targets = [s for s in sessions
+           if s["state"] in ("BUSY_LONG", "WAITING_REPLY") and not s.get("is_fastpath")]
+if any(s["session_id"] == "sess_fp_self" for s in targets):
+    print("仍为 fastpath 自会话出方案"); sys.exit(1)
+print("ok")
+sys.exit(0)
+PY
+then
+  pass "环路熔断：fastpath 自身会话被识别且不再二次外迁"
+else
+  fail "环路熔断未生效"
 fi
 
 # 9.13 watchdog：撞上限前预警 + 连续 lane 超时降级 + 熔断

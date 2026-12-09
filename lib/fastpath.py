@@ -155,6 +155,14 @@ SCAN_MAX_BYTES = 8 * 1024 * 1024
 UID_RE = re.compile(r"\b(ou_[0-9a-f]{16,}|oc_[0-9a-f]{16,})\b", re.I)
 AT_RE = re.compile(r"<at\s+user_id=")
 
+# fastpath 自身会话识别标记（2026-12-09 环路熔断）
+# 外迁子会话的触发文案里带这段标题；用它识别「这个会话本身就是 fastpath 派出来的」。
+# 为什么要识别：fastpath 子会话若因上游 429/超时停在 WAITING_REPLY，会被探针当成新的
+# 长活目标 → 再次外迁 → 再生成一个子会话 → 无限自我放大（2026-12-09 实测 4 级链：
+# 5963fa05→2dad5f09→6ca02eb0→2d771e8d→d132ca54→…）。识别后不再二次外迁。
+FASTPATH_MARKER = "【STA-100 fastpath 长活外迁】"
+FASTPATH_CRON_NAME_RE = re.compile(r"sta100-fastpath-[0-9a-f]{8,}", re.I)
+
 
 def now_ts() -> float:
     return datetime.now(timezone.utc).timestamp()
@@ -300,6 +308,7 @@ def scan_transcript(path: str, now: float, stall_window: int, max_bytes: int = S
         "user_msgs": 0, "assistant_msgs": 0, "tool_errors": 0,
         "stall_hits": [], "group": False, "targets": [],
         "first_ts": 0.0, "last_ts": 0.0,
+        "is_fastpath": False, "fastpath_line": 0,
     }
     try:
         size = os.path.getsize(path)
@@ -353,6 +362,11 @@ def scan_transcript(path: str, now: float, stall_window: int, max_bytes: int = S
                             stats["last_user_line"] = line_no
                         if AT_RE.search(text):
                             stats["group"] = True
+                        # fastpath 自身会话 → 标记（不再对它二次外迁，避免自我放大环路）
+                        if FASTPATH_MARKER in text or FASTPATH_CRON_NAME_RE.search(text):
+                            if not stats["is_fastpath"]:
+                                stats["is_fastpath"] = True
+                                stats["fastpath_line"] = line_no
                         for m in UID_RE.finditer(text):
                             tid = m.group(1)
                             if tid not in seen_targets:
@@ -479,10 +493,15 @@ def classify(rec: dict, conf: dict, now: float) -> dict:
                            "%ds ≥ FASTPATH_WAIT_REPLY_SEC=%ds" % (int(wait_age), wait_sec)))
 
     need_ack = bool(rec["pending_user"] and wait_age is not None and wait_age >= wait_sec)
+    is_fastpath = bool(rec.get("is_fastpath"))
+    if is_fastpath:
+        evidence.append(ev(rec["file"], rec.get("fastpath_line", 0), "fastpath_self_session",
+                           "本会话由 fastpath 外迁派生（自触发文案命中）→ 不再二次外迁"))
     return {
         "session_id": rec.get("session_id", ""),
         "agent": rec.get("agent", ""),
         "file": rec["file"],
+        "is_fastpath": is_fastpath,
         "state": state,
         "reason": reason,
         "pending_user": rec["pending_user"],
@@ -801,6 +820,10 @@ def _ack_auto(args, conf: dict, paths: dict, sessions: list, now: float) -> int:
         if not s.get("pending_user"):
             continue
         if s.get("group"):
+            continue
+        if s.get("is_fastpath"):
+            # fastpath 自己派出来的会话：它的「用户消息」是 cron 触发，不是真人消息
+            # → 不发秒回（否则会给无关真人发「收到，正在处理」）
             continue
         cands.append(s)
     cands.sort(key=lambda x: (x.get("wait_age_sec") or 0), reverse=True)
@@ -1144,6 +1167,25 @@ def dispatch_id_for(session: dict) -> str:
     return sha1("%s|%s" % (session.get("session_id", ""), episode))
 
 
+def session_is_fastpath(session_id: str, agent: str = "main", agents_root: str = None) -> bool:
+    """判断某会话**本身**是不是 fastpath 外迁派出来的子会话。
+
+    判据：它的 transcript 首条用户消息里带 fastpath 自触发文案。
+    只读头部 64KB（标记在第一条用户消息里），不整文件扫描。
+    """
+    if not session_id:
+        return False
+    root = agents_root or DEFAULT_AGENTS_ROOT
+    path = os.path.join(root, agent or "main", "sessions", "%s.jsonl" % session_id)
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64 * 1024)
+    except OSError:
+        return False
+    text = head.decode("utf-8", "replace")
+    return FASTPATH_MARKER in text or bool(FASTPATH_CRON_NAME_RE.search(text))
+
+
 def build_dispatch_task(plan: dict, conf: dict) -> str:
     """生成外迁子会话的任务文案（给 isolated 子会话用）。"""
     p = plan["plan"]
@@ -1191,11 +1233,28 @@ def cmd_route(args) -> int:
     paths = _paths(conf)
     now = args.now if args.now is not None else now_ts()
     sessions = probe_sessions(conf=conf, now=now, agents_root=args.agents_root)
-    targets = [s for s in sessions if s["state"] in ("BUSY_LONG", "WAITING_REPLY")]
+    candidates = [s for s in sessions if s["state"] in ("BUSY_LONG", "WAITING_REPLY")]
     if args.session:
-        targets = [s for s in targets if s["session_id"].startswith(args.session)]
+        candidates = [s for s in candidates if s["session_id"].startswith(args.session)]
+    # 环路熔断（2026-12-09）：fastpath 自己派出来的会话不再二次外迁。
+    # 否则「子会话跑挂 → 探针判 WAITING_REPLY → 再派一个子会话」会无限自我放大。
+    allow_self = _bool(conf, "FASTPATH_DISPATCH_FASTPATH_SESSIONS", False)
+    skipped_self = [s for s in candidates if s.get("is_fastpath") and not allow_self]
+    targets = [s for s in candidates if not (s.get("is_fastpath") and not allow_self)]
     plans = [build_route_plan(s, conf, now) for s in targets]
     result = {"ts": now_iso(now), "count": len(plans), "plans": plans}
+    if skipped_self:
+        result["skipped_fastpath_self"] = [
+            {"session_id": s["session_id"], "state": s["state"], "reason": s["reason"]}
+            for s in skipped_self]
+        append_ndjson(paths["ledger"], {
+            "ts": now_iso(now), "event": "dispatch_skipped_fastpath_self",
+            "count": len(skipped_self),
+            "session_ids": [s["session_id"] for s in skipped_self],
+            "reason": "fastpath 自身会话（自我放大环路）→ 不再二次外迁",
+        })
+        if not args.json:
+            print("[fastpath] 跳过 %d 个 fastpath 自身会话（防自我放大环路）" % len(skipped_self))
     if args.dispatch:
         result["dispatch"] = _enqueue_dispatch(plans, conf, paths, now, args)
     if args.json:
@@ -1336,10 +1395,27 @@ def cmd_dispatch(args) -> int:
     results = []
     ok_count = 0
     fail_count = 0
+    allow_self = _bool(conf, "FASTPATH_DISPATCH_FASTPATH_SESSIONS", False)
     for item in pending[:limit]:
         did = item.get("dispatch_id", "")
         row = {"dispatch_id": did, "session_id": item.get("session_id"),
                "trigger": item.get("trigger"), "attempts": int(item.get("attempts", 0)) + 1}
+        if not allow_self and session_is_fastpath(
+                item.get("session_id", ""), item.get("agent", "main")):
+            # 环路熔断：目标会话本身就是 fastpath 子会话 → 不再派发（否则无限自我放大）
+            row["action"] = "跳过：目标会话本身是 fastpath 子会话（防自我放大环路）"
+            results.append(row)
+            append_ndjson(paths["dispatch_queue"], {
+                "dispatch_id": did, "ts": now_iso(now), "status": "skipped_fastpath_self",
+                "session_id": item.get("session_id"), "trigger": item.get("trigger"),
+                "attempts": row["attempts"],
+            })
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "dispatch_skipped_fastpath_self",
+                "dispatch_id": did, "session_id": item.get("session_id"),
+                "reason": "目标会话本身是 fastpath 子会话 → 不再二次外迁",
+            })
+            continue
         if not _claim_dispatch(paths, did, now, ttl):
             row["action"] = "跳过：已被其他消费者占位"
             results.append(row)
