@@ -1,0 +1,13 @@
+[Unit]
+Description=Run STA-100 Harness meta self-check every 10 minutes
+Documentation=file://@ROOT@/docs/README.md
+
+[Timer]
+OnBootSec=240
+OnUnitActiveSec=600
+AccuracySec=30
+Persistent=true
+Unit=sta100-selfcheck.service
+
+[Install]
+WantedBy=timers.target

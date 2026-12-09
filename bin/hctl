@@ -2,6 +2,7 @@
 # STA-100 Harness 命令行入口
 #   hctl status | check | health | logs | collect | report | selftest | reseal | version
 #   hctl flywheel record | lookup | promote | stats | capture   （V2.0 飞轮学习机制 · 零模型调用）
+#   hctl escalate | selfcheck | suspend-check                   （V2.3 停手上报 + 元看门狗 · 零模型调用）
 set -uo pipefail
 
 SELF_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -114,6 +115,20 @@ PY
     # 阈值依据计算器（零模型调用 · 本机文件统计）
     exec python3 "$ROOT_DIR/lib/threshold_evidence.py" "$@"
     ;;
+  escalate)
+    # 停手上报（V2.3 · 零模型调用 · 引擎 lib/escalate.py）
+    #   只报 critical；degraded 只入本地日志，连续劣化才升级上报一次
+    exec python3 "$ROOT_DIR/lib/escalate.py" "$@"
+    ;;
+  selfcheck)
+    # 元看门狗（V2.3 · 零模型调用 · 引擎 lib/selfcheck.py）
+    #   看门狗看门狗：timer 活性 / 流水断流 / 服务探活 / 磁盘 / journal / 日志 / 休眠 / 双跑
+    exec python3 "$ROOT_DIR/lib/selfcheck.py" "$@"
+    ;;
+  suspend-check)
+    # 防合盖休眠现状（只读；安装需 sudo bash bin/suspend_guard.sh）
+    exec bash "$ROOT_DIR/bin/suspend_guard.sh" --check
+    ;;
   reseal)
     echo "基线锁已于 2026-12-08 退役（harness 不再维护 SOUL.md/AGENTS.md/openclaw.json 哈希锁）。"
     echo "当前基线漂移守卫：workspace scripts/baseline_drift_guard.py（只记录漂移，不阻断启动）。"
@@ -150,6 +165,13 @@ PY
     status    汇总状态
 
   cycle                      fastpath 15 分钟周期（probe→ack→route→dispatch→配额接力）
+  escalate                  停手上报（V2.3 · 零模型调用）
+    --dry-run                只打印，不写盘
+    --ack                    人工确认后解除停手标记
+  selfcheck                 元看门狗（V2.3 · 零模型调用）
+    --dry-run                只打印，不写盘
+    --json                   输出 JSON
+  suspend-check             看合盖休眠设置现状（安装：sudo bash bin/suspend_guard.sh）
   quota <子命令>             配额自动接力（V2.2 · 零模型调用）
     status    只读状态
     evaluate  判定（零副作用）

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run STA-100 Harness escalation every 5 minutes
+Documentation=file://@ROOT@/docs/README.md
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=300
+AccuracySec=20
+Persistent=true
+Unit=sta100-escalate.service
+
+[Install]
+WantedBy=timers.target

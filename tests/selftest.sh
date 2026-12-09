@@ -466,6 +466,117 @@ else
   echo "  [SKIP] 零个人真实姓名（未找到 name_guard，未扫描）"
 fi
 
+# 10 停手上报 + 元看门狗（V2.3 · 零模型调用）
+echo "-- 停手上报 + 元看门狗（V2.3）"
+
+# 10.1 新模块可编译
+for f in escalate selfcheck hconf; do
+  if python3 -m py_compile "$ROOT_DIR/lib/$f.py" 2>/dev/null; then
+    pass "lib/$f.py 可编译"
+  else
+    fail "lib/$f.py 编译失败"
+  fi
+done
+
+# 10.2 新模块零模型调用；网络口径：
+#   escalate.py —— 完全禁网络客户端（只读本地流水/日志）
+#   selfcheck.py —— 允许 urllib，但**只允许回环地址探活**（T3 真实探活 127.0.0.1:18789），
+#                   禁任何外网地址与模型 SDK
+if python3 - "$ROOT_DIR/lib/escalate.py" <<'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+bad = [m for m in ("openai", "anthropic", "litellm", "ollama", "requests",
+                   "httpx", "aiohttp", "http.client", "urllib.request", "socket")
+       if m in src]
+sys.exit(1 if bad else 0)
+PY
+then
+  pass "lib/escalate.py 零模型/零网络客户端"
+else
+  fail "lib/escalate.py 含模型 SDK 或网络客户端"
+fi
+
+if python3 - "$ROOT_DIR/lib/selfcheck.py" <<'PY'
+import re
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+bad = [m for m in ("openai", "anthropic", "litellm", "ollama", "requests",
+                   "httpx", "aiohttp") if m in src]
+if bad:
+    sys.exit(1)
+# 只允许回环地址（探活本机 gateway），出现任何非回环 URL 即失败
+for url in re.findall(r"https?://[^\"'\s)]+", src):
+    host = url.split("//", 1)[1].split(":", 1)[0].split("/", 1)[0]
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        sys.exit(1)
+sys.exit(0)
+PY
+then
+  pass "lib/selfcheck.py 零模型 + 仅回环探活"
+else
+  fail "lib/selfcheck.py 含模型 SDK 或非回环网络地址"
+fi
+
+# 10.3 配置读取统一走 harness.conf（不硬编码路径）
+for f in escalate selfcheck; do
+  if grep -q "from hconf import load_conf" "$ROOT_DIR/lib/$f.py"; then
+    pass "lib/$f.py 统一读取 harness.conf"
+  else
+    fail "lib/$f.py 未走 hconf 统一配置"
+  fi
+done
+
+# 10.4 降噪策略自测（degraded 静默 / critical 上报 / 连续劣化升级 / outbox 真落盘）
+if timeout 200 python3 "$ROOT_DIR/tests/test_escalate_policy.py" >/dev/null 2>&1; then
+  pass "降噪策略自测通过（test_escalate_policy）"
+else
+  fail "降噪策略自测失败（test_escalate_policy）"
+fi
+
+# 10.5 元看门狗故障注入自测（注入真故障必须报出来）
+if timeout 300 python3 "$ROOT_DIR/tests/test_selfcheck.py" >/dev/null 2>&1; then
+  pass "元看门狗故障注入自测通过（test_selfcheck）"
+else
+  fail "元看门狗故障注入自测失败（test_selfcheck）"
+fi
+
+# 10.6 hctl 子命令已接线
+if bash "$ROOT_DIR/bin/hctl" escalate --dry-run >/dev/null 2>&1; then
+  pass "hctl escalate 可用"
+else
+  fail "hctl escalate 不可用"
+fi
+if bash "$ROOT_DIR/bin/hctl" selfcheck --dry-run >/dev/null 2>&1; then
+  pass "hctl selfcheck 可用"
+else
+  fail "hctl selfcheck 不可用"
+fi
+
+# 10.7 systemd 单元模板齐全（用户级安装脚本按模板渲染）
+for u in sta100-escalate.service sta100-escalate.timer sta100-selfcheck.service sta100-selfcheck.timer; do
+  if [ -f "$ROOT_DIR/systemd/$u" ]; then
+    pass "systemd/$u 模板存在"
+  else
+    fail "systemd/$u 模板缺失"
+  fi
+done
+
+# 10.8 用户级安装脚本存在且可 dry-run
+if bash "$ROOT_DIR/bin/install-user-timers.sh" --dry-run >/dev/null 2>&1; then
+  pass "install-user-timers.sh --dry-run 可用"
+else
+  fail "install-user-timers.sh --dry-run 失败"
+fi
+
+# 10.9 零个人真实姓名（V2.3 新增文件 + 全树扫描）
+if [ -f "$NGUARD" ]; then
+  if python3 "$NGUARD" --strict "$ROOT_DIR/lib" "$ROOT_DIR/bin" "$ROOT_DIR/tests" "$ROOT_DIR/ops" >/dev/null 2>&1; then
+    pass "V2.3 新增文件无个人真实姓名"
+  else
+    fail "V2.3 新增文件命中个人真实姓名"
+  fi
+fi
+
 unset FASTPATH_STATE_DIR
 echo
 echo "== 自测结果：PASS=${PASS} FAIL=${FAIL} =="

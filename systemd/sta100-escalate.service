@@ -1,0 +1,16 @@
+[Unit]
+Description=STA-100 Harness escalation (critical -> stop-and-report; degraded -> local log only)
+Documentation=file://@ROOT@/docs/README.md
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 @ROOT@/lib/escalate.py
+TimeoutStartSec=120
+# stdout/stderr 进 journal（systemd 249 的 append: 目标写入不可靠，journal 更可靠）
+# 权威台账由脚本自己写：ESC_LOG（默认 workspace/logs/harness_escalation.log）
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
