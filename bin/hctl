@@ -96,6 +96,24 @@ PY
     shift || true
     exec python3 "$ROOT_DIR/lib/fastpath.py" "$sub" "$@"
     ;;
+  cycle)
+    # fastpath 周期（probe → 自动秒回 → 外迁 → 实际派发 → 配额接力）
+    exec "$ROOT_DIR/bin/fastpath-cycle.sh" "$@"
+    ;;
+  quota)
+    # 配额自动接力（V2.2 · 零模型调用 · 引擎 lib/quota_relay.py）
+    sub="${1:-}"
+    if [ -z "$sub" ]; then
+      python3 "$ROOT_DIR/lib/quota_relay.py" --help
+      exit 0
+    fi
+    shift || true
+    exec python3 "$ROOT_DIR/lib/quota_relay.py" "$sub" "$@"
+    ;;
+  threshold)
+    # 阈值依据计算器（零模型调用 · 本机文件统计）
+    exec python3 "$ROOT_DIR/lib/threshold_evidence.py" "$@"
+    ;;
   reseal)
     echo "基线锁已于 2026-12-08 退役（harness 不再维护 SOUL.md/AGENTS.md/openclaw.json 哈希锁）。"
     echo "当前基线漂移守卫：workspace scripts/baseline_drift_guard.py（只记录漂移，不阻断启动）。"
@@ -125,9 +143,18 @@ PY
   fastpath <子命令>            加速回话 + 任务处理（V2.1 · 零模型调用）
     probe     会话/通道状态探针（只读；IDLE/WAITING_REPLY/BUSY_LONG/STALLED）
     ack       生成秒回文案（默认只落盘；--send 需 FASTPATH_ACK_SEND=true）
-    route     长活外迁方案器（只出方案，不派生子会话）
+              --auto 批量处理所有「待回且超阈值」的会话
+    route     长活外迁方案器（--dispatch 可写派发队列）
+    dispatch  派发队列消费器（物化成真实 isolated 子会话）
     watchdog  加固（撞上限前预警 / 连续超时降级 / 熔断）
     status    汇总状态
+
+  cycle                      fastpath 15 分钟周期（probe→ack→route→dispatch→配额接力）
+  quota <子命令>             配额自动接力（V2.2 · 零模型调用）
+    status    只读状态
+    evaluate  判定（零副作用）
+    apply     执行接力（写状态 + 流水）
+    rollback  回滚上一次接力
 EOF
     exit 1
     ;;

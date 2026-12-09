@@ -10,14 +10,17 @@
     绝不自建飞书 HTTP 客户端。默认关闭时 ack 只落盘。
   * **只读探针**：probe / route / status 不写任何业务状态。
   * **dry-run 不写盘**：ack --dry-run 只打印，不写状态 / 流水 / 队列。
-  * **只出方案不代替动作**：route 只输出「长活外迁方案」，绝不自行派生子会话。
+  * **只出方案 + 队列两段式派发**：route 产出方案并可写派发队列；
+    dispatch 把队列条目物化成**真实的 isolated 子会话**（openclaw cron add --session isolated
+    --light-context），本模块自身**绝不**派生嵌套子会话、**绝不**用 context:"fork"。
   * **证据先行**：每个状态判定都必须附证据行（文件路径 + 行号 + 关键字段），禁止只给结论。
   * **禁个人真实姓名**：文案与输出只称「公司 / 管理层」。
 
 子命令：
   probe     会话 / 通道状态探针（IDLE / WAITING_REPLY / BUSY_LONG / STALLED）
-  ack       生成秒回文案（≤N 字，含 收到 / 处理 / 预计 / 完成后回 四要素）
-  route     长活外迁方案器（只出方案，不派生子会话）
+  ack       生成秒回文案（≤N 字，含 收到 / 处理 / 预计 / 完成后回 四要素）；--auto 批量
+  route     长活外迁方案器（--dispatch 可写派发队列）
+  dispatch  派发队列消费器（把队列条目物化成真实 isolated 子会话）
   watchdog  加固：撞上限前预警 / 连续超时降级 / 熔断
   status    汇总
   selfcheck 0 模型 / 0 网络 静态自检（供离线自测调用）
@@ -38,6 +41,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 
 HARNESS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -92,13 +96,20 @@ def _bool(conf: dict, key: str, default: bool) -> bool:
 
 
 def _paths(conf: dict = CONF) -> dict:
-    state_dir = os.environ.get("FASTPATH_STATE_DIR") or conf.get("FASTPATH_STATE_DIR") \
+    env_state = os.environ.get("FASTPATH_STATE_DIR")
+    state_dir = env_state or conf.get("FASTPATH_STATE_DIR") \
         or os.path.join(HOME, ".local", "state", "sta100-harness", "fastpath")
+    # FASTPATH_STATE_DIR 覆盖时，派生文件（派发队列）也跟到该目录（自测隔离）
+    dispatch_queue = os.path.join(state_dir, "dispatch_queue.jsonl") if env_state \
+        else (conf.get("FASTPATH_DISPATCH_QUEUE")
+              or os.path.join(state_dir, "dispatch_queue.jsonl"))
     return {
         "state_dir": state_dir,
         "state": os.path.join(state_dir, "state.json"),
         "ledger": os.path.join(state_dir, "fastpath.ndjson"),
         "queue": os.path.join(state_dir, "ack_queue.jsonl"),
+        "dispatch_queue": dispatch_queue,
+        "claims_dir": os.path.join(state_dir, "dispatch_claims"),
     }
 
 
@@ -123,10 +134,23 @@ STALL_SIGNATURES = (
 # 会话内判定为「在飞」的 assistant stopReason
 INFLIGHT_STOPS = ("toolUse", "toolCall", "running")
 
+# 判定「已给用户回复」的 assistant stopReason（其余算在飞/异常，不算回复）
+FINAL_STOPS = ("endTurn", "stop", "complete", "stop_sequence", "end_turn")
+
 # 秒回文案四要素（缺一不可）
 ACK_ELEMENTS = ("收到", "处理", "预计", "完成后回")
 
+# 秒回文案「禁含」词表：价格 / 承诺 / 对外口径 / 内部成本 一律不得出现在出站文案里。
+# 秒回只允许出现「收到 / 处理中 / 预计 N 分钟 / 完成后回」这类中性信息。
+ACK_FORBIDDEN = (
+    "价格", "报价", "成本", "费用", "元/", "块钱", "人民币", "美元", "USD", "$", "¥",
+    "承诺", "保证", "必达", "必成", "一定能", "必然", "最便宜", "优惠", "折扣", "免费",
+    "退款", "合同", "SLA", "对外口径", "内部成本", "毛利", "利润", "营收",
+)
+
 TAIL_BYTES = 512 * 1024
+# 全文件流式扫描上限（8MB）—— 超过则只看尾部；正常会话远小于此
+SCAN_MAX_BYTES = 8 * 1024 * 1024
 
 UID_RE = re.compile(r"\b(ou_[0-9a-f]{16,}|oc_[0-9a-f]{16,})\b", re.I)
 AT_RE = re.compile(r"<at\s+user_id=")
@@ -259,71 +283,123 @@ def read_recent_events(path: str, tail_bytes: int = TAIL_BYTES):
     return events, first_line
 
 
-def summarize_transcript(path: str, now: float, stall_window: int) -> dict:
-    """从会话 transcript 抽取判定所需特征。"""
-    events, _ = read_recent_events(path)
-    rec = {
+def scan_transcript(path: str, now: float, stall_window: int, max_bytes: int = SCAN_MAX_BYTES) -> dict:
+    """**流式**扫描会话 transcript（全文件，不受尾部窗口限制）。
+
+    为什么不用尾部窗口：长活会话里「用户最后一条消息」位于文件**开头**，
+    尾部窗口（512KB）会把开头裁掉 → 用户明明在等，却判定为「已回复」（漏发秒回）。
+    实测：长会话文件可达 MB 级（本机 570KB+），尾部窗口会丢事件。
+
+    内存 O(1)：只保留聚合量 + 有限状态（targets ≤ 5、stall_hits ≤ 5）。
+    """
+    stats = {
         "file": path,
-        "last_user_ts": 0.0,
-        "last_user_line": 0,
-        "last_assistant_ts": 0.0,
-        "last_assistant_line": 0,
-        "last_stop": "",
-        "user_msgs": 0,
-        "assistant_msgs": 0,
-        "tool_errors": 0,
-        "stall_hits": [],
-        "group": False,
-        "targets": [],
-        "events": len(events),
+        "last_user_ts": 0.0, "last_user_line": 0,
+        "last_assistant_ts": 0.0, "last_assistant_line": 0, "last_stop": "",
+        "last_final_ts": 0.0, "last_final_line": 0,
+        "user_msgs": 0, "assistant_msgs": 0, "tool_errors": 0,
+        "stall_hits": [], "group": False, "targets": [],
+        "first_ts": 0.0, "last_ts": 0.0,
     }
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return stats
+    start = 0
+    if size > max_bytes:
+        start = size - max_bytes
+    line_no = _count_newlines(path, start) if start else 0
     seen_targets = set()
-    for ev in events:
-        role = ev["role"]
-        ts = ev["ts"]
-        in_window = bool(ts and ts >= now - stall_window)
-        if role == "user":
-            rec["user_msgs"] += 1
-            if ts >= rec["last_user_ts"]:
-                rec["last_user_ts"] = ts
-                rec["last_user_line"] = ev["line"]
-            if AT_RE.search(ev["raw"]):
-                rec["group"] = True
-            for m in UID_RE.finditer(ev["raw"]):
-                tid = m.group(1)
-                if tid not in seen_targets:
-                    seen_targets.add(tid)
-                    rec["targets"].append(tid)
-            # 只有「用户明确报障」的文本才算卡死信号（防自我引用误判）
-            if in_window:
-                low = ev["raw"].lower()
-                for sig in STALL_SIGNATURES:
-                    if sig.lower() in low:
-                        rec["stall_hits"].append({"line": ev["line"], "sig": sig, "role": role})
-                        break
-        elif role == "assistant":
-            rec["assistant_msgs"] += 1
-            if ts >= rec["last_assistant_ts"]:
-                rec["last_assistant_ts"] = ts
-                rec["last_assistant_line"] = ev["line"]
-                rec["last_stop"] = ev["stop"]
-            # 运行被中断（aborted / error）= 硬卡死信号（仅当它就是「最后一轮」才算）
-        elif role == "toolResult":
-            if '"isError":true' in ev["raw"].replace(" ", ""):
-                rec["tool_errors"] += 1
+    try:
+        with open(path, "rb") as fh:
+            if start:
+                fh.seek(start)
+            buf = b""
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                buf += chunk
+                lines = buf.split(b"\n")
+                buf = lines.pop()
+                for raw in lines:
+                    line_no += 1
+                    if not raw.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "replace"))
+                    except ValueError:
+                        continue
+                    if obj.get("type") != "message":
+                        continue
+                    msg = obj.get("message") or {}
+                    role = msg.get("role") or ""
+                    stop = msg.get("stopReason") or ""
+                    ts = msg.get("timestamp")
+                    try:
+                        ts = float(ts) / 1000.0 if ts and float(ts) > 1e11 else float(ts or 0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if ts:
+                        if not stats["first_ts"] or ts < stats["first_ts"]:
+                            stats["first_ts"] = ts
+                        if ts > stats["last_ts"]:
+                            stats["last_ts"] = ts
+                    text = raw.decode("utf-8", "replace")
+                    if role == "user":
+                        stats["user_msgs"] += 1
+                        if ts >= stats["last_user_ts"]:
+                            stats["last_user_ts"] = ts
+                            stats["last_user_line"] = line_no
+                        if AT_RE.search(text):
+                            stats["group"] = True
+                        for m in UID_RE.finditer(text):
+                            tid = m.group(1)
+                            if tid not in seen_targets:
+                                seen_targets.add(tid)
+                                if len(stats["targets"]) < 5:
+                                    stats["targets"].append(tid)
+                        # 只有「用户明确报障」的文本才算卡死信号（防自我引用误判）
+                        if ts and ts >= now - stall_window:
+                            low = text.lower()
+                            for sig in STALL_SIGNATURES:
+                                if sig.lower() in low:
+                                    if len(stats["stall_hits"]) < 5:
+                                        stats["stall_hits"].append({"line": line_no, "sig": sig, "role": role})
+                                    break
+                    elif role == "assistant":
+                        stats["assistant_msgs"] += 1
+                        if ts >= stats["last_assistant_ts"]:
+                            stats["last_assistant_ts"] = ts
+                            stats["last_assistant_line"] = line_no
+                            stats["last_stop"] = stop
+                        # 「已给用户回复」= 非在飞 stopReason（endTurn 等）
+                        if stop in FINAL_STOPS and ts >= stats["last_final_ts"]:
+                            stats["last_final_ts"] = ts
+                            stats["last_final_line"] = line_no
+                    elif role == "toolResult":
+                        if '"isError":true' in text.replace(" ", ""):
+                            stats["tool_errors"] += 1
+    except OSError:
+        return stats
+    return stats
+
+
+def summarize_transcript(path: str, now: float, stall_window: int) -> dict:
+    """从会话 transcript 抽取判定所需特征（全文件流式扫描）。"""
+    rec = scan_transcript(path, now, stall_window)
+    rec["events"] = rec["user_msgs"] + rec["assistant_msgs"]
+    # 运行被中断（aborted / error）= 硬卡死信号（仅当它就是「最后一轮」才算）
     if rec["last_stop"] in ("aborted", "error") and rec["last_assistant_ts"] \
             and rec["last_assistant_ts"] >= now - stall_window:
         rec["stall_hits"].append({"line": rec["last_assistant_line"],
                                   "sig": "run_" + rec["last_stop"], "role": "assistant"})
-    # assistant 之后是否还有 user（= 有待回消息）
+    # 用户最后一条消息之后没有一条真正给用户的回复（endTurn 等）= 仍在等
     rec["pending_user"] = bool(
         rec["last_user_ts"] and
-        (rec["last_assistant_ts"] == 0 or rec["last_user_ts"] > rec["last_assistant_ts"])
+        (rec["last_final_ts"] == 0 or rec["last_user_ts"] > rec["last_final_ts"])
     )
     rec["inflight"] = rec["last_stop"] in INFLIGHT_STOPS
-    stamps = [e["ts"] for e in events if e["ts"]]
-    rec["first_ts"] = min(stamps) if stamps else 0.0
-    rec["last_ts"] = max(stamps) if stamps else 0.0
     return rec
 
 
@@ -412,6 +488,7 @@ def classify(rec: dict, conf: dict, now: float) -> dict:
         "pending_user": rec["pending_user"],
         "inflight": rec["inflight"],
         "need_ack": need_ack,
+        "last_user_ts": rec.get("last_user_ts", 0),
         "wait_age_sec": int(wait_age) if wait_age is not None else None,
         "run_age_sec": int(run_age) if run_age is not None else None,
         "tool_errors": rec["tool_errors"],
@@ -514,23 +591,122 @@ def rotated_ids() -> set:
     return out
 
 
+# ------------------------------------------------------------------ 出站目标反查
+
+
+def session_store_entry(agent: str, session_id: str) -> dict:
+    """从本机 session store 反查会话的出站目标（只读，零模型）。"""
+    path = os.path.join(HOME, ".openclaw", "agents", agent, "sessions", "sessions.json")
+    data = read_json(path, {}) or {}
+    if not isinstance(data, dict):
+        return {}
+    for key, val in data.items():
+        if not isinstance(val, dict) or val.get("sessionId") != session_id:
+            continue
+        ctx = val.get("deliveryContext") or {}
+        return {
+            "session_key": key,
+            "to": ctx.get("to") or val.get("lastTo") or "",
+            "chat_type": val.get("chatType") or "",
+            "channel": ctx.get("channel") or val.get("lastChannel") or "",
+            "is_subagent": ":subagent:" in str(key),
+        }
+    return {}
+
+
+def normalize_target(to: str) -> str:
+    """把 store 里的 deliveryContext.to 归一成 message send 可用的 target。"""
+    to = (to or "").strip()
+    if to.startswith("user:"):
+        return to[len("user:"):]
+    return to
+
+
+def session_locked(session_file: str, max_age_sec: int = 1800) -> dict:
+    """判断会话 transcript 是否正被占用（OpenClaw 写锁）。
+
+    平台事实（2026-12-09 实测）：一轮 agent turn 运行期间，gateway 持有该会话的
+    `.jsonl.lock`；此时 `openclaw message send` 写入该会话会抛
+    SessionWriteLockTimeoutError（等 60s 后失败）→ **不打断正在跑的回合**，
+    只在锁空闲（回合已结束 = 用户真的等不到回复）时才发秒回。
+    """
+    out = {"locked": False, "lock_path": "", "age_sec": None, "pid": None}
+    if not session_file:
+        return out
+    lock_path = session_file + ".lock"
+    try:
+        st = os.stat(lock_path)
+    except OSError:
+        return out
+    out["lock_path"] = lock_path
+    out["age_sec"] = int(max(0, time.time() - st.st_mtime))
+    try:
+        with open(lock_path, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        out["pid"] = data.get("pid")
+        out["created_at"] = data.get("createdAt")
+    except (OSError, ValueError):
+        pass
+    # 锁超过 lane 上限（默认 1800s）视为陈旧（那一轮早该结束了）
+    out["locked"] = out["age_sec"] <= max_age_sec
+    return out
+
+
+def resolve_ack_target(session: dict, explicit: str = "") -> dict:
+    """确定秒回出站目标：显式参数 > 消息内容里的 ID > session store 反查。"""
+    if explicit:
+        return {"target": explicit, "source": "explicit"}
+    if session.get("targets"):
+        return {"target": session["targets"][0], "source": "message_content"}
+    entry = session_store_entry(session.get("agent", ""), session.get("session_id", ""))
+    return {"target": normalize_target(entry.get("to", "")), "source": "session_store",
+            "session_key": entry.get("session_key", ""), "chat_type": entry.get("chat_type", ""),
+            "is_subagent": entry.get("is_subagent", False)}
+
+
 # ------------------------------------------------------------------ ack（秒回）
 
 
-def build_ack_text(eta_min: int, max_chars: int = 40) -> str:
-    """生成秒回文案：≤max_chars，且必须含四要素（收到 / 处理 / 预计 / 完成后回）。"""
-    templates = [
+def ack_templates(eta_min: int) -> list:
+    """秒回文案白名单模板。
+
+    硬约束：文案只由固定模板生成，**不拼接任何用户内容 / 业务内容**；
+    因此天然不含价格、承诺、对外口径、内部成本。措辞只做「收到 / 处理 / 预计 / 完成后回」。
+    """
+    return [
         "收到，正在处理，预计 %d 分钟内完成，完成后回你结果。" % eta_min,
         "收到，处理中，预计 %d 分钟完成，完成后回。" % eta_min,
         "收到，处理中，预计 %d 分钟，完成后回。" % eta_min,
-        "收到，处理中，稍后回。" ,
     ]
-    for text in templates:
+
+
+def build_ack_text(eta_min: int, max_chars: int = 40) -> str:
+    """生成秒回文案：≤max_chars 且必须含四要素；不合规则返回空串（**宁可不发**）。"""
+    for text in ack_templates(eta_min):
         if len(text) <= max_chars and all(el in text for el in ACK_ELEMENTS):
             return text
-    # 兜底：截断后仍须保留四要素（最短模板已含四要素）
-    shortest = "收到，处理中，预计 %d 分钟，完成后回。" % eta_min
-    return shortest[:max_chars] if len(shortest) > max_chars else shortest
+    # 兜底：模板已全部超长 / 缺要素 → 不生成文案（调用方据此拒绝发送）
+    return ""
+
+
+def ack_text_is_safe(text: str, eta_min: int = 10, max_chars: int = 40) -> tuple:
+    """秒回文案安全闸：≤字数上限 + 含四要素 + 命中白名单模板 + 不含禁含词。
+
+    返回 (ok: bool, reason: str)。任何一条不满足 → 不许发送。
+    """
+    if not text:
+        return False, "空文案"
+    if len(text) > max_chars:
+        return False, "字数超限 %d>%d" % (len(text), max_chars)
+    miss = [el for el in ACK_ELEMENTS if el not in text]
+    if miss:
+        return False, "缺要素 %s" % ",".join(miss)
+    if text not in ack_templates(eta_min):
+        return False, "不在白名单模板内"
+    bad = [w for w in ACK_FORBIDDEN if w in text]
+    if bad:
+        return False, "命中禁含词 %s" % ",".join(bad)
+    return True, "ok"
 
 
 def ack_fingerprint(session_id: str, text: str) -> str:
@@ -554,12 +730,34 @@ def run_openclaw(cmd, timeout: int = 60):
 
 
 def resolve_target(target: str, channel: str, runner=None) -> dict:
-    """用 openclaw channels resolve 校验目标是否可解析（只读校验，不发送）。"""
+    """校验出站目标是否可解析（只读校验，**不发送**）。
+
+    两级校验（缺一不可）：
+      ① 首选 `openclaw channels resolve --channel <ch> --kind auto --json <target>`
+      ② 若该通道不支持 resolve（本机 feishu 实测：rc=1「Channel feishu does not support resolve」），
+         退化为 `openclaw message send --dry-run --json` 干跑：干跑成功且回显 payload.to
+         即视为目标可解析（干跑不投递任何消息）。
+    """
     runner = runner or run_openclaw
     cmd = ["openclaw", "channels", "resolve", "--channel", channel, "--kind", "auto", "--json", target]
     rc, out, err = runner(cmd, timeout=45)
+    if rc == 0 and bool((out or "").strip()):
+        return {"cmd": " ".join(cmd), "rc": rc, "stdout": clip(out, 800), "stderr": clip(err, 300),
+                "resolved": True, "method": "channels_resolve"}
+    # 降级：干跑校验目标
+    dry_cmd = ["openclaw", "message", "send", "--channel", channel, "--target", target,
+               "--message", "ping", "--dry-run", "--json"]
+    rc2, out2, err2 = runner(dry_cmd, timeout=60)
+    resolved = False
+    try:
+        payload = json.loads((out2 or "").strip() or "{}")
+        resolved = bool(payload.get("payload", {}).get("to")) and rc2 == 0
+    except (ValueError, AttributeError):
+        resolved = False
     return {"cmd": " ".join(cmd), "rc": rc, "stdout": clip(out, 800), "stderr": clip(err, 300),
-            "resolved": rc == 0 and bool(out.strip())}
+            "resolved": resolved, "method": "dry_run_probe",
+            "fallback_cmd": " ".join(dry_cmd), "fallback_rc": rc2,
+            "fallback_stdout": clip(out2, 400), "fallback_stderr": clip(err2, 300)}
 
 
 def send_ack_text(text: str, target: str, channel: str, runner=None, dry_run: bool = False) -> dict:
@@ -574,6 +772,184 @@ def send_ack_text(text: str, target: str, channel: str, runner=None, dry_run: bo
             "sent": rc == 0 and not dry_run}
 
 
+def _ack_auto(args, conf: dict, paths: dict, sessions: list, now: float) -> int:
+    """自动秒回：批量处理「探针判定 WAITING_REPLY / BUSY_LONG 且用户最后一条消息未被回复」的私聊会话。
+
+    硬安全约束（缺一不可，全部在本函数内实现并在自测中校验）：
+      ① 双闸：配置 FASTPATH_ACK_SEND=true **且** 命令行显式 --send（外加自动化总闸 FASTPATH_ACK_AUTOSEND）
+      ② 同会话冷却 FASTPATH_ACK_COOLDOWN_SEC 内不重复发
+      ③ 文案 ≤ FASTPATH_ACK_MAX_CHARS 且含四要素（收到/处理/预计/完成后回）+ 禁含词闸
+      ④ 目标必须能解析（channels resolve，不支持时退化为 dry-run 干跑校验）
+      ⑤ 外部进程只允许 openclaw（run_openclaw argv 白名单，静态自检强制）
+      ⑥ 发送失败只记流水、不抛栈，退出码非 0
+      ⑦ 文案只含中性信息（白名单模板 + 禁含词表）
+    """
+    cooldown = _int(conf, "FASTPATH_ACK_COOLDOWN_SEC", 300)
+    channel = args.channel or conf.get("FASTPATH_CHANNEL", "feishu")
+    eta = args.eta_min if args.eta_min else _int(conf, "FASTPATH_ACK_ETA_MIN", 10)
+    max_chars = _int(conf, "FASTPATH_ACK_MAX_CHARS", 40)
+    text = build_ack_text(eta, max_chars)
+    safe, safe_reason = ack_text_is_safe(text, eta, max_chars)
+    send_enabled = _bool(conf, "FASTPATH_ACK_SEND", False)
+    autosend_enabled = _bool(conf, "FASTPATH_ACK_AUTOSEND", True)
+    limit = args.max_per_cycle if args.max_per_cycle else _int(conf, "FASTPATH_ACK_MAX_PER_CYCLE", 3)
+
+    cands = []
+    for s in sessions:
+        if s["state"] not in ("WAITING_REPLY", "BUSY_LONG"):
+            continue
+        if not s.get("pending_user"):
+            continue
+        if s.get("group"):
+            continue
+        cands.append(s)
+    cands.sort(key=lambda x: (x.get("wait_age_sec") or 0), reverse=True)
+    cands = cands[:limit]
+
+    st = load_state(paths)
+    results = []
+    sent_count = 0
+    failed_count = 0
+
+    for s in cands:
+        sid = s["session_id"]
+        tgt = resolve_ack_target(s, args.target)
+        target = tgt["target"]
+        row = {
+            "session_id": sid, "agent": s["agent"], "state": s["state"], "reason": s["reason"],
+            "channel": channel, "target": target, "target_source": tgt.get("source", ""),
+            "text": text, "chars": len(text), "wait_age_sec": s.get("wait_age_sec"),
+        }
+        if tgt.get("is_subagent"):
+            row["action"] = "跳过：子会话（不对子会话发秒回）"
+            results.append(row)
+            continue
+        lock = session_locked(s.get("file", ""), _int(conf, "FASTPATH_LANE_LIMIT_SEC", 1800))
+        if lock.get("locked"):
+            # 正在跑的回合 → 不打断（OpenClaw 会话写锁；发过去必然超时失败）
+            row["action"] = "跳过：会话正在执行中（写锁占用，pid=%s，%ds 前起）→ 等真实回复" % (
+                lock.get("pid"), lock.get("age_sec"))
+            row["lock"] = lock
+            results.append(row)
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_skipped", "session_id": sid,
+                "reason": "session_locked", "lock": lock,
+            })
+            continue
+        if not target:
+            row["action"] = "跳过：无法确定出站目标"
+            results.append(row)
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_skipped", "session_id": sid,
+                "reason": "no_target",
+            })
+            continue
+        last = st["ack"]["last"].get(sid)
+        if last and (now - float(last.get("ts", 0))) < cooldown:
+            row["action"] = "跳过：冷却中（同会话 %ds 内只发一次）" % cooldown
+            row["last_ack_ts"] = last.get("ts")
+            results.append(row)
+            continue
+        if not safe:
+            row["action"] = "拒绝发送：秒回文案不合规（%s）" % safe_reason
+            results.append(row)
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_rejected", "session_id": sid,
+                "reason": safe_reason, "text": text,
+            })
+            continue
+        if not args.send:
+            # 双闸未开 → 只落盘，不发送（dry-run 则什么都不写）
+            row["action"] = ("dry-run：未写盘、未发送" if args.dry_run
+                             else "已落盘待发队列（未发送：需 --send 且 FASTPATH_ACK_SEND=true）")
+            results.append(row)
+            if args.dry_run:
+                continue
+            append_ndjson(paths["queue"], {
+                "ts": now_iso(now), "session_id": sid, "channel": channel, "target": target,
+                "text": text, "fingerprint": ack_fingerprint(sid, text), "status": "queued",
+                "state": s["state"], "reason": s["reason"],
+            })
+            st["ack"]["last"][sid] = {"ts": now, "fingerprint": ack_fingerprint(sid, text)}
+            continue
+        if not send_enabled:
+            row["action"] = "拒绝发送：FASTPATH_ACK_SEND=false（双闸未齐）"
+            results.append(row)
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_rejected", "session_id": sid,
+                "reason": "FASTPATH_ACK_SEND=false",
+            })
+            continue
+        if not autosend_enabled:
+            row["action"] = "拒绝发送：FASTPATH_ACK_AUTOSEND=false（自动化总闸关闭）"
+            results.append(row)
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_rejected", "session_id": sid,
+                "reason": "FASTPATH_ACK_AUTOSEND=false",
+            })
+            continue
+        # ④ 目标可解析校验
+        resolution = {"resolved": False, "rc": -1, "stdout": "", "stderr": "", "cmd": ""}
+        try:
+            resolution = resolve_target(target, channel)
+        except Exception as exc:  # 失败只记流水，不抛栈
+            resolution = {"resolved": False, "rc": -1, "stdout": "",
+                          "stderr": "%s: %s" % (type(exc).__name__, exc), "cmd": ""}
+        row["resolve"] = resolution
+        if not resolution.get("resolved"):
+            row["action"] = "发送失败：目标不可解析（已记流水）"
+            results.append(row)
+            failed_count += 1
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "ack_send_failed", "session_id": sid,
+                "target": target, "channel": channel, "stage": "resolve",
+                "rc": resolution.get("rc"), "stderr": resolution.get("stderr"),
+            })
+            continue
+        result = {"sent": False, "rc": -1, "stdout": "", "stderr": "", "cmd": ""}
+        try:
+            result = send_ack_text(text, target, channel)
+        except Exception as exc:  # 失败只记流水，不抛栈
+            result = {"sent": False, "rc": -1, "stdout": "",
+                      "stderr": "%s: %s" % (type(exc).__name__, exc), "cmd": ""}
+        row["send"] = result
+        row["action"] = "已发送" if result["sent"] else "发送失败（已记流水）"
+        if result["sent"]:
+            sent_count += 1
+        else:
+            failed_count += 1
+        append_ndjson(paths["queue"], {
+            "ts": now_iso(now), "session_id": sid, "channel": channel, "target": target,
+            "text": text, "fingerprint": ack_fingerprint(sid, text),
+            "status": "sent" if result["sent"] else "failed",
+            "rc": result["rc"], "stdout": result["stdout"], "stderr": result["stderr"],
+        })
+        append_ndjson(paths["ledger"], {
+            "ts": now_iso(now), "event": "ack_sent" if result["sent"] else "ack_send_failed",
+            "session_id": sid, "target": target, "channel": channel,
+            "rc": result["rc"], "stdout": result["stdout"], "stderr": result["stderr"],
+        })
+        st["ack"]["last"][sid] = {"ts": now, "fingerprint": ack_fingerprint(sid, text)}
+        results.append(row)
+
+    if not args.dry_run:
+        save_state(st, paths)
+    out = {
+        "ts": now_iso(now), "mode": "auto", "candidates": len(cands),
+        "sent": sent_count, "failed": failed_count,
+        "gates": {"fastpath_ack_send": send_enabled, "fastpath_ack_autosend": autosend_enabled,
+                  "explicit_send": bool(args.send), "text_safe": safe, "text_reason": safe_reason,
+                  "cooldown_sec": cooldown, "max_chars": max_chars},
+        "results": results,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if failed_count:
+        return 4
+    if args.send and not send_enabled:
+        return 3
+    return 0
+
+
 def cmd_ack(args) -> int:
     conf = CONF
     paths = _paths(conf)
@@ -583,6 +959,8 @@ def cmd_ack(args) -> int:
         return 0
 
     sessions = probe_sessions(conf=conf, now=now, agents_root=args.agents_root)
+    if args.auto:
+        return _ack_auto(args, conf, paths, sessions, now)
     target_session = args.session
     chosen = None
     if target_session:
@@ -603,10 +981,12 @@ def cmd_ack(args) -> int:
     eta = args.eta_min if args.eta_min else _int(conf, "FASTPATH_ACK_ETA_MIN", 10)
     max_chars = _int(conf, "FASTPATH_ACK_MAX_CHARS", 40)
     text = build_ack_text(eta, max_chars)
+    safe, safe_reason = ack_text_is_safe(text, eta, max_chars)
     fingerprint = ack_fingerprint(chosen["session_id"], text)
     cooldown = _int(conf, "FASTPATH_ACK_COOLDOWN_SEC", 300)
     channel = args.channel or conf.get("FASTPATH_CHANNEL", "feishu")
-    target = args.target or (chosen["targets"][0] if chosen["targets"] else "")
+    tgt = resolve_ack_target(chosen, args.target)
+    target = tgt["target"]
 
     st = load_state(paths)
     last = st["ack"]["last"].get(chosen["session_id"])
@@ -626,6 +1006,9 @@ def cmd_ack(args) -> int:
         "fingerprint": fingerprint,
         "cooldown_sec": cooldown,
         "cooldown_hit": cooled,
+        "text_safe": safe,
+        "text_safe_reason": safe_reason,
+        "target_source": tgt.get("source", ""),
         "evidence": chosen["evidence"],
     }
 
@@ -633,6 +1016,15 @@ def cmd_ack(args) -> int:
         plan["action"] = "dry-run：未写盘、未发送"
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
+
+    if not safe:
+        plan["action"] = "拒绝发送：秒回文案不合规（%s）" % safe_reason
+        append_ndjson(paths["ledger"], {
+            "ts": now_iso(now), "event": "ack_rejected", "session_id": chosen["session_id"],
+            "reason": safe_reason, "text": text,
+        })
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 3
 
     if args.send and not _bool(conf, "FASTPATH_ACK_SEND", False):
         plan["action"] = "拒绝发送：FASTPATH_ACK_SEND=false（未写盘）"
@@ -642,6 +1034,18 @@ def cmd_ack(args) -> int:
     if cooled:
         plan["action"] = "跳过：冷却中（同会话 %ds 内只发一次）" % cooldown
         plan["last_ack_ts"] = last.get("ts")
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+
+    lock = session_locked(chosen.get("file", ""), _int(conf, "FASTPATH_LANE_LIMIT_SEC", 1800))
+    plan["lock"] = lock
+    if lock.get("locked"):
+        plan["action"] = "跳过：会话正在执行中（写锁占用，pid=%s，%ds 前起）→ 等真实回复" % (
+            lock.get("pid"), lock.get("age_sec"))
+        append_ndjson(paths["ledger"], {
+            "ts": now_iso(now), "event": "ack_skipped", "session_id": chosen["session_id"],
+            "reason": "session_locked", "lock": lock,
+        })
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return 0
 
@@ -729,13 +1133,62 @@ def build_route_plan(session: dict, conf: dict, now: float) -> dict:
             "main_session_reply": "只回摘要 + 产物路径，不在主会话内跑长活",
             "parallel_hint": "同时在飞长活建议 ≤ %d 个" % _int(conf, "FASTPATH_MAX_PARALLEL_HINT", 3),
         },
-        "note": "本模块只出方案，绝不派生子会话；实际派发由上层会话决定",
+        "note": "本模块只出方案，绝不派生子会话；实际派发由 dispatch 阶段执行",
         "evidence": session["evidence"],
     }
 
 
+def dispatch_id_for(session: dict) -> str:
+    """派发单号：同一「请求回合」内保持稳定（用户新消息 → 新单号 → 允许再次外迁）。"""
+    episode = int(session.get("last_user_ts") or 0)
+    return sha1("%s|%s" % (session.get("session_id", ""), episode))
+
+
+def build_dispatch_task(plan: dict, conf: dict) -> str:
+    """生成外迁子会话的任务文案（给 isolated 子会话用）。"""
+    p = plan["plan"]
+    return (
+        "【STA-100 fastpath 长活外迁】\n"
+        "原会话：%s（agent=%s）\n"
+        "触发：%s —— %s\n"
+        "执行要求：\n"
+        "1) 这是独立隔离会话（context=isolated、lightContext=true），请在 %d 秒内完成。\n"
+        "2) 完成后把产物（摘要 + 关键输出）写入：%s\n"
+        "3) 最后只回一段摘要 + 产物路径；不要在主会话跑长活。\n"
+        "4) 禁 fork、禁嵌套派生子会话。\n"
+        "5) 禁对外发送价格 / 承诺 / 对外口径 / 内部成本信息。"
+        % (plan["session_id"], plan["agent"], plan["trigger"], plan["reason"],
+           int(p["timeoutSeconds"]), p["artifact_path"])
+    )
+
+
+def read_dispatch_queue(path: str) -> list:
+    """读派发队列（追加式，同一 dispatch_id 以最后一条为准）。"""
+    rows = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    latest = {}
+    for row in rows:
+        did = row.get("dispatch_id")
+        if not did:
+            continue
+        latest[did] = row
+    return list(latest.values())
+
+
 def cmd_route(args) -> int:
     conf = CONF
+    paths = _paths(conf)
     now = args.now if args.now is not None else now_ts()
     sessions = probe_sessions(conf=conf, now=now, agents_root=args.agents_root)
     targets = [s for s in sessions if s["state"] in ("BUSY_LONG", "WAITING_REPLY")]
@@ -743,16 +1196,208 @@ def cmd_route(args) -> int:
         targets = [s for s in targets if s["session_id"].startswith(args.session)]
     plans = [build_route_plan(s, conf, now) for s in targets]
     result = {"ts": now_iso(now), "count": len(plans), "plans": plans}
+    if args.dispatch:
+        result["dispatch"] = _enqueue_dispatch(plans, conf, paths, now, args)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print("[fastpath] 长活外迁方案 %d 条（只出方案，不派生子会话）" % len(plans))
+        print("[fastpath] 长活外迁方案 %d 条" % len(plans))
         for p in plans:
             pl = p["plan"]
             print("  - %s [%s] %s" % (p["session_id"], p["trigger"], p["reason"]))
             print("      context=%s lightContext=%s timeout=%ss 产物=%s" % (
                 pl["context"], pl["lightContext"], pl["timeoutSeconds"], pl["artifact_path"]))
+        if args.dispatch:
+            print("[fastpath] 派发队列：新增 %d 条（队列 %s）" % (
+                result["dispatch"]["enqueued"], paths["dispatch_queue"]))
     return 0
+
+
+def _enqueue_dispatch(plans: list, conf: dict, paths: dict, now: float, args) -> dict:
+    """把外迁方案写入派发队列（去重：同一 dispatch_id 只入队一次）。"""
+    existing = read_dispatch_queue(paths["dispatch_queue"])
+    known = {r.get("dispatch_id") for r in existing}
+    added = 0
+    skipped = 0
+    for plan in plans:
+        did = dispatch_id_for(plan)
+        if did in known:
+            skipped += 1
+            continue
+        row = {
+            "dispatch_id": did,
+            "ts": now_iso(now),
+            "session_id": plan["session_id"],
+            "agent": plan["agent"],
+            "trigger": plan["trigger"],
+            "reason": plan["reason"],
+            "status": "pending",
+            "plan": plan["plan"],
+            "task": build_dispatch_task(plan, conf),
+            "evidence": plan["evidence"],
+        }
+        append_ndjson(paths["dispatch_queue"], row)
+        known.add(did)
+        added += 1
+    append_ndjson(paths["ledger"], {
+        "ts": now_iso(now), "event": "dispatch_enqueued", "added": added, "skipped": skipped,
+        "queue": paths["dispatch_queue"],
+    })
+    return {"enqueued": added, "skipped": skipped, "queue": paths["dispatch_queue"],
+            "total": len(known)}
+
+
+def _claim_dispatch(paths: dict, did: str, now: float, ttl: int) -> bool:
+    """原子占位（O_CREAT|O_EXCL）：同一 dispatch_id 同时只允许一个消费者物化。"""
+    try:
+        os.makedirs(paths["claims_dir"], exist_ok=True)
+    except OSError:
+        return False
+    path = os.path.join(paths["claims_dir"], "%s.claim" % did)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        os.write(fd, ("%s\n" % now_iso(now)).encode("utf-8"))
+        os.close(fd)
+        return True
+    except FileExistsError:
+        try:
+            age = now - os.path.getmtime(path)
+        except OSError:
+            age = 0
+        if age < ttl:
+            return False
+        # 过期占位（上次消费方挂了）→ 接管
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return _claim_dispatch(paths, did, now, ttl)
+    except OSError:
+        return False
+
+
+def _release_dispatch_claim(paths: dict, did: str) -> None:
+    try:
+        os.unlink(os.path.join(paths["claims_dir"], "%s.claim" % did))
+    except OSError:
+        pass
+
+
+def materialize_dispatch(item: dict, conf: dict, runner=None) -> dict:
+    """把派发条目物化成**真实的 isolated 子会话**。
+
+    机制（本机 OpenClaw 实测可用）：`openclaw cron add --session isolated --light-context`
+    → 调度器在一个全新隔离会话里跑一次 agent turn（context=isolated、lightContext=true、
+    超时 = FASTPATH_SUBAGENT_TIMEOUT_SEC=1500）。本函数**不**派生嵌套子会话、**不**用 fork。
+    """
+    runner = runner or run_openclaw
+    timeout = min(_int(conf, "FASTPATH_SUBAGENT_TIMEOUT_SEC", 1500), 1500)
+    p = item.get("plan") or {}
+    name = "sta100-fastpath-%s" % (item.get("session_id", "unknown")[:16])
+    cmd = ["openclaw", "cron", "add",
+           "--name", name,
+           "--session", "isolated",
+           "--light-context",
+           "--timeout-seconds", str(timeout),
+           "--at", "%ds" % _int(conf, "FASTPATH_DISPATCH_DELAY_SEC", 20),
+           "--message", item.get("task", ""),
+           "--delete-after-run",
+           "--no-deliver",
+           "--json"]
+    # 配额接力：若排班声明了备选模型，则**按排班**给本次外迁用备选（不改全局模型配置）
+    relay = read_json(_paths(conf)["state"], {}) or {}
+    relay_model = ((relay.get("quota") or {}).get("relay_model") or "").strip()
+    if relay_model:
+        cmd += ["--model", relay_model]
+    rc, out, err = runner(cmd, timeout=90)
+    return {"cmd": " ".join(cmd), "rc": rc, "stdout": clip(out, 1200), "stderr": clip(err, 400),
+            "materialized": rc == 0}
+
+
+def cmd_dispatch(args) -> int:
+    """派发队列消费器：把队列条目物化成真实 isolated 子会话（零模型调用）。"""
+    conf = CONF
+    paths = _paths(conf)
+    now = args.now if args.now is not None else now_ts()
+    if not _bool(conf, "FASTPATH_ENABLED", True):
+        print("[fastpath] FASTPATH_ENABLED=false，已跳过（未写盘）")
+        return 0
+    if not _bool(conf, "FASTPATH_DISPATCH_ENABLED", True):
+        print("[fastpath] FASTPATH_DISPATCH_ENABLED=false，已跳过（未写盘）")
+        return 0
+    items = read_dispatch_queue(paths["dispatch_queue"])
+    pending = [i for i in items if i.get("status") in ("pending", "failed")]
+    if args.session:
+        pending = [i for i in pending if str(i.get("session_id", "")).startswith(args.session)]
+    limit = args.max_per_cycle if args.max_per_cycle else _int(conf, "FASTPATH_DISPATCH_MAX_PER_CYCLE", 2)
+    ttl = _int(conf, "FASTPATH_DISPATCH_CLAIM_TTL_SEC", 900)
+    max_attempts = _int(conf, "FASTPATH_DISPATCH_MAX_ATTEMPTS", 3)
+
+    results = []
+    ok_count = 0
+    fail_count = 0
+    for item in pending[:limit]:
+        did = item.get("dispatch_id", "")
+        row = {"dispatch_id": did, "session_id": item.get("session_id"),
+               "trigger": item.get("trigger"), "attempts": int(item.get("attempts", 0)) + 1}
+        if not _claim_dispatch(paths, did, now, ttl):
+            row["action"] = "跳过：已被其他消费者占位"
+            results.append(row)
+            continue
+        if args.dry_run:
+            row["action"] = "dry-run：未物化"
+            row["would_materialize"] = True
+            results.append(row)
+            _release_dispatch_claim(paths, did)
+            continue
+        result = materialize_dispatch(item, conf)
+        row["materialize"] = result
+        if result["materialized"]:
+            ok_count += 1
+            row["action"] = "已物化为 isolated 子会话"
+            append_ndjson(paths["dispatch_queue"], {
+                "dispatch_id": did, "ts": now_iso(now), "status": "dispatched",
+                "session_id": item.get("session_id"), "trigger": item.get("trigger"),
+                "attempts": row["attempts"], "cron_cmd": result["cmd"],
+                "cron_stdout": result["stdout"], "artifact_path": (item.get("plan") or {}).get("artifact_path"),
+            })
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "dispatch_materialized", "dispatch_id": did,
+                "session_id": item.get("session_id"), "cron_cmd": result["cmd"],
+                "artifact_path": (item.get("plan") or {}).get("artifact_path"),
+            })
+        else:
+            fail_count += 1
+            row["action"] = "物化失败（已记流水）"
+            append_ndjson(paths["dispatch_queue"], {
+                "dispatch_id": did, "ts": now_iso(now), "status": "failed",
+                "session_id": item.get("session_id"), "trigger": item.get("trigger"),
+                "attempts": row["attempts"], "error": result["stderr"] or result["stdout"],
+            })
+            append_ndjson(paths["ledger"], {
+                "ts": now_iso(now), "event": "dispatch_failed", "dispatch_id": did,
+                "session_id": item.get("session_id"), "rc": result["rc"],
+                "error": result["stderr"] or result["stdout"],
+            })
+            if row["attempts"] >= max_attempts:
+                append_ndjson(paths["dispatch_queue"], {
+                    "dispatch_id": did, "ts": now_iso(now), "status": "abandoned",
+                    "session_id": item.get("session_id"), "attempts": row["attempts"],
+                })
+        _release_dispatch_claim(paths, did)
+        results.append(row)
+
+    out = {"ts": now_iso(now), "mode": "dispatch", "queue": paths["dispatch_queue"],
+           "pending": len(pending), "materialized": ok_count, "failed": fail_count,
+           "results": results}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print("[fastpath] 派发队列：待处理 %d 条，已物化 %d 条，失败 %d 条（队列 %s）" % (
+            len(pending), ok_count, fail_count, paths["dispatch_queue"]))
+        for r in results:
+            print("  - %s %s" % (r.get("dispatch_id", "")[:12], r.get("action", "")))
+    return 0 if fail_count == 0 else 4
 
 
 # ------------------------------------------------------------------ watchdog（加固）
@@ -891,16 +1536,24 @@ def cmd_status(args) -> int:
     qcounts = {}
     for item in queue:
         qcounts[item.get("status", "?")] = qcounts.get(item.get("status", "?"), 0) + 1
+    dispatch = read_dispatch_queue(paths["dispatch_queue"])
+    dcounts = {}
+    for item in dispatch:
+        dcounts[item.get("status", "?")] = dcounts.get(item.get("status", "?"), 0) + 1
     result = {
         "ts": now_iso(now),
         "enabled": _bool(conf, "FASTPATH_ENABLED", True),
         "ack_send": _bool(conf, "FASTPATH_ACK_SEND", False),
+        "ack_autosend": _bool(conf, "FASTPATH_ACK_AUTOSEND", True),
+        "dispatch_enabled": _bool(conf, "FASTPATH_DISPATCH_ENABLED", True),
         "counts": counts,
         "sessions_total": len(sessions),
         "need_ack": [s["session_id"] for s in sessions if s["need_ack"]],
         "degraded": [sid for sid, v in st["sessions"].items() if v.get("lane_timeout_streak", 0) >= 2],
         "watchdog_breaker": st["watchdog"].get("breaker"),
         "ack_queue": {"path": paths["queue"], "counts": qcounts, "total": len(queue)},
+        "dispatch_queue": {"path": paths["dispatch_queue"], "counts": dcounts, "total": len(dispatch)},
+        "quota_relay": st.get("quota") or {},
         "ledger": paths["ledger"],
         "state": paths["state"],
     }
@@ -908,13 +1561,17 @@ def cmd_status(args) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print("[fastpath] 状态（%s）" % result["ts"])
-        print("  开关      : enabled=%s ack_send=%s" % (result["enabled"], result["ack_send"]))
+        print("  开关      : enabled=%s ack_send=%s ack_autosend=%s dispatch=%s" % (
+            result["enabled"], result["ack_send"], result["ack_autosend"], result["dispatch_enabled"]))
         print("  会话分布  : %s（合计 %d）" % (
             " ".join("%s=%d" % (k, v) for k, v in sorted(counts.items())) or "无", len(sessions)))
         print("  待回需秒回: %s" % (", ".join(result["need_ack"]) or "无"))
         print("  降级会话  : %s" % (", ".join(result["degraded"]) or "无"))
         print("  熔断      : %s" % (result["watchdog_breaker"] or "无"))
         print("  ack 队列  : %s" % result["ack_queue"]["counts"])
+        print("  派发队列  : %s" % result["dispatch_queue"]["counts"])
+        if result["quota_relay"]:
+            print("  配额接力  : %s" % json.dumps(result["quota_relay"], ensure_ascii=False))
     return 0
 
 
@@ -1016,21 +1673,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ack", help="生成秒回文案（默认只落盘不发送）")
     p.add_argument("--session", default=None, help="指定会话 id（缺省取第一个需秒回的私聊）")
-    p.add_argument("--target", default=None, help="出站目标 id（缺省从会话内容解析）")
+    p.add_argument("--target", default=None, help="出站目标 id（缺省从会话内容/session store 解析）")
     p.add_argument("--channel", default=None, help="通道（默认取 FASTPATH_CHANNEL）")
     p.add_argument("--eta-min", dest="eta_min", type=int, default=None, help="预计完成分钟数")
     p.add_argument("--agents-root", dest="agents_root", default=None)
     p.add_argument("--now", type=float, default=None)
     p.add_argument("--dry-run", action="store_true", help="只打印，不写盘、不发送")
     p.add_argument("--send", action="store_true", help="真发（还需 FASTPATH_ACK_SEND=true）")
+    p.add_argument("--auto", action="store_true", help="批量处理所有待回会话（WAITING_REPLY/BUSY_LONG）")
+    p.add_argument("--max-per-cycle", dest="max_per_cycle", type=int, default=None,
+                   help="单轮最多处理多少个会话")
     p.set_defaults(func=cmd_ack)
 
-    p = sub.add_parser("route", help="长活外迁方案器（只出方案）")
+    p = sub.add_parser("route", help="长活外迁方案器（--dispatch 可写入派发队列）")
     p.add_argument("--session", default=None)
     p.add_argument("--agents-root", dest="agents_root", default=None)
     p.add_argument("--now", type=float, default=None)
     p.add_argument("--json", action="store_true")
+    p.add_argument("--dispatch", action="store_true", help="把方案写入派发队列（不派发）")
     p.set_defaults(func=cmd_route)
+
+    p = sub.add_parser("dispatch", help="派发队列消费器（物化成真实 isolated 子会话）")
+    p.add_argument("--session", default=None)
+    p.add_argument("--now", type=float, default=None)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="只打印将派发的内容，不物化")
+    p.add_argument("--max-per-cycle", dest="max_per_cycle", type=int, default=None)
+    p.set_defaults(func=cmd_dispatch)
 
     p = sub.add_parser("watchdog", help="加固：预警 / 降级 / 熔断")
     p.add_argument("--agents-root", dest="agents_root", default=None)

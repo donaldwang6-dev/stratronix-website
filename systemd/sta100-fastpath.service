@@ -1,0 +1,8 @@
+[Unit]
+Description=STA-100 Harness fastpath cycle (probe -> auto-ack -> dispatch -> quota relay)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=@ROOT@/bin/fastpath-cycle.sh
+TimeoutStartSec=600
