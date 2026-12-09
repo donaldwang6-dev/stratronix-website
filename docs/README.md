@@ -1,8 +1,21 @@
-# STA-100 Harness v2.0
+# STA-100 Harness v2.3
 
 Ubuntu 统一安装的**运行时护栏层**。目标不是让模型变聪明，而是让 STA-100 在任何情况下**都有一个可预期、可解释、可恢复的结果**——不再出现"报错、不能用、没答案、客户体验崩"。
 
 适用：Ubuntu 20.04 / 22.04 / 24.04，systemd 环境，Python ≥ 3.8。全部脚本为 bash + python3，无外部依赖。
+
+> **2026-12-10 变更（V2.3 · 停手上报 + 元看门狗并入本体）**
+> 1. **停手上报** `lib/escalate.py` + `hctl escalate`：体检流水 → 发现异常 → 写上报件 + 打「停手标记」。**只报 `critical`**；`degraded`（上游慢/日志噪声）默认只进本地日志，不刷屏；`degraded` 连续 3 次（45 分钟）才升级上报一次，之后每再持续 4 次复报一次（防漏报）。阈值在 `conf/harness.conf` 的 `ESC_*`。
+> 2. **元看门狗** `lib/selfcheck.py` + `hctl selfcheck`：**看门狗的看门狗**——体检 HARNESS 自己是否静默失效：timer 停摆 / 流水断流 / 服务假活（HTTP 真实探活）/ 磁盘 / journal 膨胀 / 日志无上限 / 合盖休眠 / cron+systemd 双跑。8 类检测 19 项，阈值在 `conf/harness.conf` 的 `SELFCHECK_*`。
+> 3. **调度**：两者均为**用户级** systemd unit（需读用户 journal、写用户 home），与系统级体检单元分开：`bash bin/install-user-timers.sh`（`--dry-run` / `--remove`）。
+> 4. **防合盖休眠** `bin/suspend_guard.sh`：笔记本合盖默认 suspend → 所有 user timer 停摆。`sudo bash bin/suspend_guard.sh` 装一次（幂等）；`hctl suspend-check` 看现状。
+> 5. **统一配置读取** `lib/hconf.py`：所有模块的阈值走 `conf/harness.conf`，环境变量优先于配置文件；不执行 shell，无注入面。
+> 6. **离线自测**扩到第 10 组门禁（16 项），`tests/selftest.sh` 从 PASS=49 增至 PASS=66；另有两套故障注入自测（`tests/test_escalate_policy.py` 6 项、`tests/test_selfcheck.py` 9 项）。
+> 7. **飞书边缘路由** `ops/`：本机 /etc/hosts 钉死过期节点导致出站 403 时，把 `open.feishu.cn` 指向实测可用边缘 IP（探测失败自动回落系统解析），仅影响指定进程。
+>
+> **全部新增内容 0 模型调用**（纯 bash + python3 标准库），不消耗 TOKEN。
+
+---
 
 > **2026-12-08 变更（本机定制）**
 > 1. **基线锁已退役**：`baseline/`（SOUL.md / AGENTS.md / openclaw.json 哈希锁）与 `lib/baseline_check.py` 已删除（备份包 `retired-20261208/harness-baseline-removed.tar.gz`）。权威基线改由 workspace 自有 `scripts/baseline_drift_guard.py` 维护，**只记录漂移、绝不阻断启动**。`hctl check` 不再因基线 FAIL。
@@ -131,6 +144,13 @@ hctl flywheel record --from-json ev.json   # 记一条经验（事件层流水�
 hctl flywheel stats                        # 复发次数 / 待复盘 / 归档建议
 hctl flywheel promote FW-xxxx               # 生成规则层草稿（人工确认后才落盘）
 hctl flywheel capture --dry-run             # 自动捕获四路异常（guard/repair/health/circuit）
+
+# 停手上报 + 元看门狗（V2.3 · 0 模型调用）
+hctl escalate --dry-run        # 巡检异常（只报 critical；degraded 只入本地日志）
+hctl escalate --ack            # 已人工确认 → 解除停手标记
+hctl selfcheck --dry-run       # 自检 HARNESS 自身是否静默失效（8 类检测）
+hctl selfcheck --json          # 机器可读输出
+hctl suspend-check             # 看合盖休眠设置现状（安装：sudo bash bin/suspend_guard.sh）
 ```
 
 ---
@@ -161,14 +181,24 @@ hctl flywheel capture --dry-run             # 自动捕获四路异常（guard/r
 ## 8. 目录说明
 
 ```
-sta100-harness-v2.0/
+sta100-harness-v2.3/
 ├── install.sh / uninstall.sh     安装与卸载
 ├── conf/harness.conf             全部阈值与策略（唯一要按客户调的文件）
+│   └── git.local.conf            本机 git 远端（gitignore，不随包外发）
 ├── bin/  preflight.sh healthcheck.sh collect.sh hctl
+│        install-user-timers.sh   装用户级单元（escalate / selfcheck）
+│        suspend_guard.sh         防合盖休眠（需 sudo 一次）
+│        repo-migrate.sh          迁移到独立仓库
 ├── lib/  context_guard.py tool_gateway.py empty_reply_guard.py repair.py flywheel.py
-├── systemd/   预检 + 定时体检单元模板
-├── tests/selftest.sh             离线自测
-└── docs/  README.md RUNBOOK.md AFTERSALES.md FLYWHEEL.md
+│        fastpath.py quota_relay.py threshold_evidence.py
+│        escalate.py               停手上报（V2.3）
+│        selfcheck.py              元看门狗（V2.3）
+│        hconf.py                  统一配置读取（V2.3）
+├── ops/   飞书边缘路由与验证（按需）
+├── systemd/   预检 + 定时体检单元模板（+ escalate / selfcheck 用户级模板）
+├── tests/  selftest.sh
+│           test_escalate_policy.py / test_selfcheck.py   离线故障注入自测
+└── docs/  README.md RUNBOOK.md AFTERSALES.md FLYWHEEL.md FASTPATH.md
 ```
 
 ---
