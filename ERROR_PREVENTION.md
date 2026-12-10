@@ -590,3 +590,110 @@
 - **适用条件**：任务类型＝代码推送/版本化/备份；环境＝本机 Linux + GitHub（donaldwang6-dev 账号，SSH key 有效、PAT 失效）；失败机制＝凭据失效 + 本地仓库与远端历史分叉。**不适用于**：① 有有效 PAT 且仓库为独占（可直接 push main）② 单机本地 bare 仓库备份（无需凭据）。
 - **反僵化**：**一次 PAT 失效不升级为「禁用 HTTPS push」**——SSH 已验证可用且更安全；本条只在「凭据 401 / 历史 merge-base 为空」两种失败机制上收紧，其余场景照旧。分支托管是**过渡形态**，拿到有效 PAT 后应把 harness 迁到独立私有仓库 `sta100-harness`，不改代码只换 remote。
 - **验证状态**：**已验证**（SSH 认证 `Hi donaldwang6-dev`；harness 仓库远端 `jerry/sta100-harness` = 6fb0e22 可 ls-remote 校验；workspace 报告分支 `jerry/workspace-reports` 推送成功；`tests/selftest.sh` 回归 PASS=44 FAIL=0；远端 main 仍为 f4cb6a8a 未被改动）｜**未验证**（独立私有库 `sta100-harness` 的创建与切换 —— 缺有效 PAT，需管理层用 GitHub 账号建库或换发 token）。
+
+## 2026-12-09 飞书「长时间不回」根因：边缘节点级 IP 封禁（非应用权限、非通道坏）
+- **现象**：入站正常（消息收得到），出站 REST 全断 → `tenant_access_token/internal` 与 `im/v1/messages` 均 403，body 为 openresty HTML（`Forbid_code: 040010`），非 JSON 权限错码（如 99991663）。日志 `final reply failed` + fastpath ack_queue 12/12 失败。同期模型侧 429 → `assistant turn failed before producing content`。
+- **根因**：`open.feishu.cn` 多边缘节点对同一出口 IP（113.91.140.52）判定不一致——183.60.205.7 → 403，59.36.213.115 → 200（能取到 token 并成功发消息）。DNS 轮询命中坏节点即全断；换个节点/换解析即恢复。
+- **最小修正**：① 用 `curl --resolve open.feishu.cn:443:<健康IP>` 直连健康节点取 token + 发消息（已验证 200/code=0）；② 长期修法 = 把解析钉到健康节点（/etc/hosts 需 sudo，或给网关注入 DNS 补丁——属改 agent 配置，需授权）。
+- **预防规则**：飞书「没反应」三层查升级为四层——① 出站能否推 ② 日志 replies=0 ③ lane 超时 ④ **403 是 HTML 还是 JSON：HTML=边缘 WAF 按节点封 IP（换节点可解），JSON=应用权限/凭据问题**。排查时先按 IP 逐节点测 `--resolve`，别直接重启网关。
+- **适用条件**：任何「飞书发不出去/收得到但没回」且日志出现 403 的场景。
+- **反僵化**：若 403 是 JSON 错误码且换节点无效，则不适用本条，按凭据/权限查。
+- **验证状态**：已验证（16:03 定位，16:10 经健康节点直发成功 message_id om_x100b7ea48ff5a8a4c08de9b726995f1）。
+
+## 2026-12-09 16:30 增补：飞书出口节点级封锁的可用路径与「无备用模型」叠加
+- **事件**：13:08 起飞书 REST 全断（收得到、回不去）。复核 DNS 6 个节点：113.105.138.87 / 113.105.138.88 / 183.3.203.37 / 183.61.231.136 → 连接不可用（超时），183.60.205.7 → HTTP 403（openresty HTML，Forbid_code 040010），仅 59.36.213.115 → HTTP 200（能取 token）。同一 appId/appSecret 在 open.larksuite.com → code=0，且能读到同一租户的群（oc_c07e…「SSH 组织模式」= CN 日志同 id）与私聊（oc_2328a2f… p2p）→ 属「同 app 跨域可达」，非凭据问题。
+- **增补结论**：① 换 DNS 解析/换节点可解（已知健康节点 59.36.213.115）；② 配置级长期修法 = 飞书通道 domain 切 `lark`（插件 FeishuDomainSchema 支持 feishu|lark，domain=lark → https://open.larksuite.com/open-apis）——属改 agent 配置，需授权，且切换后必须复测入站长连接（WS）仍能收消息，不能只看 REST 200；③ 本次叠加「零备用模型」：DeepSeek 无 apiKey、Qwen key 401、周一至周五排班 fallbacks=[] → MiniMax 额度一打满（12:00–14:43 共 158 次 429「已达到 Token Plan 用量上限」）即全线失声，92 次会话全部 error 收尾。
+- **预防规则**：飞书「不回」四问升级为五问——① 出站能否推 ② 日志 replies=0 ③ lane 超时 ④ 403 是 HTML 还是 JSON（HTML=边缘节点按 IP 封，换节点可解；JSON=权限/凭据）⑤ **DNS 逐节点 `--resolve` 实测**，别只看整体 403 就判「应用坏了」；另：判定「额度打满」后必须查备用通道是否真可用，否则等于没有兜底。
+- **适用条件**：飞书通道 + 单一主力模型无有效 fallback 的环境。
+- **反僵化**：若 domain=lark 切换后入站 WS 收不到消息，则该路径不适用，退回 DNS 钉节点或申请应用侧换出口 IP。
+- **验证状态**：部分验证（节点级已实测；larksuite 只读接口已实测 code=0；改 domain 与入站 WS 复测待授权后执行）。
+
+## 2026-12-09 18:10 复发：飞书「收得到、回不去」= 边缘节点 WAF 封出口 IP（旧钉解未落地 + 6 IP 里 4 个不可达）
+- **现象**：12:26 起 gateway 每 2 分钟一次 `tenant_access_token/internal` → HTTP 403、body 是 openresty HTML（`Forbid_code: 040010`，open.feishu.cn），非 JSON 权限错码。入站正常（16:07 仍收到 `ou_c84e…` 消息，WS 长连接 ESTAB 到 155.102.176.86:443），但每条回复都失败：`final reply failed: Cannot destructure property 'tenant_access_token' … undefined`（token 取不到 → SDK 解构炸）。当日累计 403×287、`final reply failed`×1104。
+- **根因（与 16:03 同一机制，但旧解没落地）**：`/etc/hosts` 自 **6/15** 起钉了 6 个边缘 IP，文件 mtime 至今未变（说明上次只用了 `curl --resolve` 单次绕过，从未真正改 hosts）：`113.105.138.87 / .88 / 183.3.203.37 / 183.61.231.136` → 连接超时不可达；`183.60.205.7` → **403 WAF 封本机出口 IP**；仅 `59.36.213.115` → HTTP 200 code=0（已复测 token code=0）。DNS 顺序里 183.60.205.7 排在健康节点前，Node 先拿到能连上的它 → 全部请求变 403。凭据/权限无辜：同 appId/appSecret 在 `open.larksuite.com` → HTTP 200 code=0。
+- **最小修正**：① **必须真改 `/etc/hosts`**（不能只 `--resolve` 绕过）：`sudo bash scripts/feishu_edge_fix.sh 59.36.213.115`（脚本自动备份 + 只留健康节点 + 改后自检）；改完必要时 `openclaw gateway restart` 清连接池/旧 DNS 缓存。② 备选（属改 agent 配置，需授权）：`channels.feishu.domain` 由 `feishu` 切 `lark`（插件支持 feishu|lark → https://open.larksuite.com/open-apis），切后**必须复测入站 WS 仍能收消息**，不能只看 REST 200。
+- **预防规则**：① 复发判定加一条**「/etc/hosts 是否真落地」**——`stat -c %y /etc/hosts` 看 mtime，没变 = 上次解法只是绕过不是修复；② hosts 里**只保留体检实测 HTTP 200 的节点**，其余全删，别留「超时/被封」节点占位（DNS 顺序会优先命中它们）；③ 每次复发先跑 `python3 scripts/feishu_edge_health.py`（0 模型）拿健康节点清单再动手，别凭印象挑 IP；④ 403 是 HTML=边缘 WAF（换节点可解），JSON（如 99991663）=应用权限/凭据。
+- **适用条件**：飞书通道出站全断 + 日志 403 HTML + 入站仍收得到。
+- **反僵化**：若体检显示全部节点都不健康 → 本条不适用，转查出口 IP 是否被整体封（换出口/WARP 分流）或走 domain=lark。
+- **验证状态**：部分验证（节点级实测：59.36.213.115 token code=0；183.60.205.7 复现 403 HTML；4 节点复现超时；larksuite code=0）。hosts 真改 + 网关重启 + 入站 WS 复测 **待执行**（sudo 需密码，JERRY 无免密 sudo）。
+
+## 2026-12-09 21:56–22:20 飞书出站 403 复发·根治落地：免 sudo 的「进程内域名级路由」（Donald 拍板第 1 项「换出口·改一条域名级路由」）
+- **事件**：12:26 起飞书 REST 出站全 403（边缘 WAF 封本机出口 IP），收得到、回不去；21:39 给 Donald 三个选项，Donald 回「1. do as 1」＝ 走代理出口 / 改域名级路由。
+- **根因实测（本轮逐项复核，非猜测）**：
+  1. `/etc/hosts` 自 6/15 钉死 `open.feishu.cn` 6 个边缘 IP（mtime 未变）：`113.105.138.87 / .88 / 183.3.203.37 / 183.61.231.136` → 连接超时（curl rc=28）；`183.60.205.7` → **HTTP 403 openresty HTML**；仅 `59.36.213.115` → 200 code=0。
+  2. **真实 DNS（dig @1.1.1.1）给的 `98.96.242.53 / 98.96.213.145` 用同一 appId/appSecret 实测 200 code=0 正常** → 凭据/权限无辜，纯粹是节点选择问题。
+  3. 代理侧实测：mihomo 7890 **无订阅节点**（config.yaml 里 `YOUR_SUBSCRIPTION_URL` 是占位符，proxy-provider 全空）→ 走 mihomo 等于 DIRECT，出口 IP 本来就是 WARP（`api.ipify.org` 直连/走代理同为 `104.28.192.14`）→ **「换代理出口」这条对本故障无效**，必须改的是「解析到哪个边缘节点」。
+  4. 本机 `sudo -n` 需密码 → 改不了 /etc/hosts（这也是 16:03/18:10 两次「根治」没落地的真实原因，不是漏做，是无权限）。
+- **最小修正（免 sudo、免改 agent 配置、只影响网关进程）**：`scripts/feishu_edge_route.cjs`（Node 预加载）覆盖 `dns.lookup`，把 `open.feishu.cn` / `open.larksuite.com` 指向实测可用节点，**探测 TCP 443 不通就自动回落系统解析**（不会把链路改坏）；经 systemd drop-in `openclaw-gateway.service.d/20-feishu-edge-route.conf` 用 `NODE_OPTIONS=--require` 注入网关进程。
+- **预防规则**：① 飞书 403 HTML → **先逐 IP `--resolve` 体检**（`scripts/feishu_edge_health.py`），再决定改解析还是换出口，别凭印象挑 IP；② 改 `/etc/hosts` 需要 sudo，**无免密 sudo 时不要反复尝试同一条死路**——改走「进程内 DNS 覆盖」；③ 「换代理出口」前必须先验代理真有上游节点 + 出口 IP 真的变（本机 mihomo 无订阅、出口 IP 不变＝白做）；④ 改完必须复测「系统解析 + 预加载」两条路的 remote IP，确认真的换了节点。
+- **适用条件**：飞书/其他 API 出站被边缘 WAF 按 IP 封（403 HTML）、入站正常、真实 DNS 节点可用、本机无免密 sudo。
+- **反僵化**：若所有候选节点 TCP 443 都不通 → 预加载自动回落系统解析（不劣化），此时再走「换出口 IP / domain=lark」路径；若属 JSON 错误码（如 99991663）→ 本条不适用，按凭据/权限查。
+- **验证状态**：已验证（22:05–22:15 逐项实测：不加 preload → connected_ip=183.60.205.7 http=403；加 preload → connected_ip=98.96.242.53 http=200 code=0；axios 与 fetch(undici) 两条链路都生效；systemd drop-in 已 `daemon-reload` 生效，22:20 排程一次延迟重启 + `scripts/verify_feishu_route.sh` 自动验收，结果写 `logs/feishu_route_verify.log`）。
+
+## 2026-12-09 22:55 harness 告警噪音治理：停手上报只报 critical（汪杰拍板）
+- **现象**：22:09–22:24 harness 连报 degraded（errors_5min 峰值 53 / timeouts 24），自动修理判「上游慢/日志噪声」只记录不重启；但 `scripts/harness_escalate.py` 把 degraded 和 critical 同等上报 → 一天刷 74 次上报、outbox 告警文件堆到 50 行、每条 degraded 都打一次「停手标记」逼 JERRY 停下来汇报 → 噪音淹没真信号。
+- **根因**：harness 侧语义本已分层（degraded=计数超标但服务还活着，critical=服务不可用/资源耗尽），但上报侧 `ABNORMAL=("degraded","critical")` 没做分层，degraded 直接触发停手。
+- **最小修正**（`scripts/harness_escalate.py`，零模型调用）：
+  1. 分流：`status==critical` → 照旧写 outbox + 打停手标记；`status==degraded` → **只进本地日志** `logs/harness_escalation.log`，不写 outbox、不打停手标记。
+  2. 防漏报阀：`degraded` 连续 ≥3 次体检（45 分钟窗口）→ 合成一条 critical 升级上报一次；之后每再持续 4 次（约 1 小时）复报一次。
+  3. 断档重置：degraded→ok→degraded 视为新一轮连续，用 `streak_start_ts` 判定，不被上一轮标记吞掉。
+  4. 合成事件去重键带 `seq=N`（跨轮不撞车）；窗口基准取流水最后一条 ts（harness 停更不会被误算成持续劣化）。
+- **预防规则**：① 告警必须按「需不需要人介入」分层，不能把计数超标和真故障同等对待；② 降噪≠漏报，必须留一条「持续 N 次则升级」的兜底阀；③ 任何降噪改动先写离线测试（`scripts/test_harness_escalate_policy.py`，5 条路径全离线）再上线。
+- **适用条件**：harness 上报链路（escalate 脚本）。**不影响** guard.ndjson 运行失败 / lane 超时（用户端看得见的失败，本身已标 critical，仍照旧上报+停手）。
+- **反僵化**：若某天出现「critical 也太吵」→ 改用 `HARNESS_ESC_MIN_STATUS` env 调阀，不用改代码；degraded 频次本身是上游变慢的先行指标，日志里仍完整保留。
+- **验证状态**：已验证（5/5 离线测试通过：T1 degraded 单条静默 / T2 critical 上报 / T3 degraded×3 升级 / T4 guard 失败仍上报 / T5 degraded→ok→degraded 二次升级；生产 dry-run 确认当前 ok → 静默；outbox 今日噪音已清理并留 `.bak-20261209`）。
+
+## 2026-12-09 23:15 HARNESS 元看门狗（看门狗看门狗）：防止「静默失效」（汪杰：保证及时工作）
+- **现象**：HARNESS 只体检「gateway 服务活不活」，但**没人体检「HARNESS 自己活不活」**。实测发现：10 个 timer 里有 3 个 `Persistent=false`（重启后不补跑 = 静默失效一整轮）；`jerry-auto-resume` / `cycling-loop-watchdog` 是 disabled（故意关的，不该监控）；日志无轮转；合盖默认 `HandleLidSwitch=suspend` → 合盖即整机挂起、所有 user timer 停摆、无人知晓。
+- **根因**：护栏体系有「被护栏护住的对象」，但**缺「护栏自身的护栏」**。timer 被禁/被清空/被重启清状态/机器睡过去 → 没有任何一层能发现 → HARNESS 看起来在跑，实际已死。
+- **最小修正**（新增 `scripts/harness_selfcheck.py`，零模型调用，systemd user timer 每 10 分钟）：
+  1. **T1 timer 活性**：10 个关键 timer 的「上次执行时间」超 2 个周期 → critical。判据用**服务实际执行时间**（`ExecMainStartTimestamp`）而非 `LastTriggerUSec`（后者被 restart 清空会误报）。
+  2. **T2 体检流水断流**：`health.ndjson` 最后一条超 30 分钟 → critical。
+  3. **T3 gateway 真实探活**：HTTP 打 `127.0.0.1:18789`（systemd active ≠ 服务能用）。
+  4. **T4 磁盘余量** / **T5 journal 体积** / **T6 日志体积 + 主动截断**（保最近 2000 行）/ **T7 suspend 痕迹**（合盖风险）/ **T8 cron+systemd 双跑**（重复上报）。
+  5. **disabled 的 timer 跳过不监控**（`is-enabled` 判定），避免把故意关的当故障。
+  6. 接进 escalate 链路：`selfcheck.ndjson` 的 critical → 走原有上报 + 停手标记；warn → 只入本地日志。
+  7. 补齐 3 个 timer 的 `Persistent=true`；新增 `sta100-selfcheck.timer`（Persistent=true，10 分钟一轮）。
+  8. 合盖保护：`scripts/harness_suspend_guard.sh`（幂等、备份、幂等重装）—— **需 sudo 执行一次**。
+- **预防规则**：① 任何「保证 X 及时工作」的承诺，必须同时有一条「X 自己是否还在工作」的检测线，否则等于没保证；② timer 类守护必须 `Persistent=true`（否则重启后静默失效）；③ 自检脚本必须做**故障注入测试**（`scripts/test_harness_selfcheck.py`，9 条路径），否则极易退化成「永远报 ok 的装饰品」；④ 检测 disabled/未启用状态，避免把「故意关掉」误判成故障（防噪音）。
+- **适用条件**：本机 HARNESS 体系（Linux + systemd user timer + cron）。不适用于容器无 systemd 环境。
+- **反僵化**：若某天元看门狗本身告警太吵 → 先看 `~/.openclaw/state/harness_selfcheck.json` 的 findings 明细定位误报源，再调周期/阈值；**禁止**直接把脚本改成永远 ok。阈值集中在 `WATCHED_TIMERS` / 各项 `_MAX_*` 常量，改一处即可。
+- **验证状态**：已验证（故障注入 9/9 通过：T1 timer 停摆 / T1b 正常不误报 / T2 流水断流 / T3 探活失败 / T4 磁盘不足 / T5 journal 过大 / T6 日志截断 / T7 suspend 痕迹 / T8 双跑；生产 19 项全 ok；escalate 链路注入验证通过——selfcheck critical 能被正确捕获上报）。
+
+## 2026-12-09 23:25 escalate 调度源 cron → systemd user timer 迁移（汪杰批准「按你的建议去修改」）
+- **动机**：cron 调度在关机/挂起/重启后**不补跑**，且无执行历史可查；systemd timer 有 `Persistent=true`（开机/唤醒后自动补跑）+ `LastTriggerUSec`/`ExecMainStartTimestamp` 可查执行史。
+- **改动**：
+  1. 新增 `sta100-escalate.service` + `.timer`（`OnUnitActiveSec=300`、`Persistent=true`、`OnBootSec=90`）。
+  2. crontab 移除 escalate 行（**只删这一行**，其余 34 个 cron 任务逐行 diff 验证未受影响；迁移前 crontab 全量备份 `/tmp/crontab.backup.<时间戳>`）。
+  3. stdout 走 journal 而非文件重定向：systemd 249 的 `StandardOutput=append:<file>` 实测**写入不生效**（日志增量恒为 0）；权威台账仍由脚本自己写 `logs/harness_escalation.log`。
+  4. escalate timer 加入元看门狗 `WATCHED_TIMERS` 名单（否则它自己断了没人知道）。
+- **迁移中发现并修掉的真 bug（比迁移本身更重要）**：
+  - **【严重·静默丢告警】** escalate 写 outbox 用 `if len(lines) > 4` 判定是否落盘。但 outbox 文件已存在时 `lines` 只装**新条目**（头部不再追加），1~2 条新事件 → 长度不足 4 → **整份不写**，日志却照样打印「已上报 N 条」。**表面成功、实际丢告警**，且长期不可见。修为：显式区分 `new_rows`，有新条目就追加；打印数量改为 `len(new_rows)`。已加测试 T6「outbox 已存在时仍写入」锁死。
+  - **【检测漏判】** 元看门狗的双跑检测只认 `harness_escalate`/`harness-escalate`，漏了实际命名 `sta100-escalate` → 迁移后误报「无任何调度源」。已改为三选一并细化三态（双跑=warn / 仅 cron=warn 建议迁移 / 仅 systemd=ok / 都没有=critical）。
+  - **【口径失真】** 旧 cron 那行把 stdout 重定向到 `harness_escalate_cron.log`，迁移后该文件不再更新 → 日志断流。已改由 journal 承接 + 保留脚本自写台账。
+- **预防规则**：① 迁移调度源必须**先验新源稳定（连跑≥3 次 success）再删旧源**，绝不能先删后建；② 删 cron 条目前**全量备份 + 迁移后逐行 diff**（只数行数会误判，注释行/空行/有效任务行要分开数）；③ **「打印成功」不等于「真的落盘」**——凡有落盘动作的代码，必须有「读回验证」测试项；④ 阈值/命名判定要覆盖实际在用的所有命名变体。
+- **适用条件**：本机 Linux + systemd user + cron 混合调度。任何「从 cron 迁 systemd」的迁移都适用。
+- **反僵化**：迁移后若 journal 里的 escalate 日志不便查 → `journalctl --user -u sta100-escalate.service -n 50`；权威结构化台账始终在 `logs/harness_escalation.log`。**禁止**为了"日志好看"把 stdout 又重定向回文件（已证明 append: 不可靠）。
+- **验证状态**：已验证（escalate 策略测试 6/6、元看门狗测试 9/9、生产自检 20 项全 ok、**真实端到端**：注入 critical → systemd 服务执行 → outbox 实际增量 2 行且条目可 grep 到 → 测试数据已清理、生产状态已恢复、停手标记已 ack）。
+
+---
+
+## 2026-12-10 · 客户批次交付链三坑（1210 批次）
+
+- **事件**：1210 批次（④MSP/⑤Edge）出现三处交付事故：① 子会话撞 1500s lane 超时被 kill，回报丢失；② 汇总文件 memory/lead_ready_20261210.md 只写了 1 条（实际 16 条），口径与数据源脱节；③ scripts/out/kv_1210 被异步进程重写成 5 张卡（含 2 条待核条目），若不校验会带待核客户进 CRM。
+- **根因**：① 长链跑在单一子会话里，最后一步"写汇总 + 回报"落在超时线之后；② 汇总由子会话手写、未从同一数据源生成；③ 交付目录名固定、可被重入覆盖，且交付后未做 outbox 实盘校验。
+- **最小修正**：① 派子会话时把"落盘（memory + outbox 交付卡）"设为最后一个动作并留 10% 时间余量，回报放落盘之后；② 汇总一律由固定脚本（scripts/out/clean_1210.py 类）从交付数据源生成，人不手写；③ 交付用带批次的独立目录（kv_<batch>_final）+ 交付后按 company 集合实盘校验 outbox，与 PASS 集合不一致即隔离。
+- **预防规则**：① timeoutSeconds ≤1500 且子任务关键落盘在 80% 时间内完成；② 汇总/名单文件禁止手写，必须脚本生成且能复跑；③ 交付后必检：outbox 中本批卡的 company 集合 == PASS 集合，且每张卡来源数据含 AI 实证原文句（否则 ICP-AI 巡检判 NONE 隔离）；④ 固定目录名在有并发写入者时一律改为批次后缀独立目录。
+- **适用条件**：所有"搜企业 → 出名单 → 交付 CRM"批次（①②③④⑤ 各类皆适用），以及任何多 Agent/多脚本共写同一输出目录的场景。
+- **反僵化说明**：本条不否定"派子会话跑长活"——它只要求落盘先于回报、汇总脚本化、交付可校验；单站抓取等短任务不受影响。
+- **验证状态**：1210 批次已闭环（复核 16 条 → PASS 11 → selfcheck 11 PASS → outbox 11 张；2 条待核已隔离）；校验脚本 scripts/out/deliver2_1210.py 可复跑。
+
+## 2026-12-10 09:05 工作区↔HARNESS 双份实现 + 元看门狗双跑检测误报（汪杰：昨晚改的放进 harness）
+
+- **事件**：① 昨晚（12-09 22:14–23:19）在**工作区**新建的 `feishu_edge_route.cjs` / `verify_feishu_route.sh` / `test_harness_*.py` 与 HARNESS 内实现重复 → 两份事实源；其中工作区版 `verify_feishu_route.sh` 还把飞书 token 响应体前 40 字节写进日志（凭据入日志）。② 元看门狗 T8「cron+systemd 双跑」每天报 warn，实为**误报**：crontab 里只剩一行注释「escalate 已迁 systemd，cron 这一路已移除」，检测却按全文匹配字符串 → 把注释当调度。
+- **根因**：① 「先在工作区落地、事后并入 harness」的顺序没守住，合并时只搬文件、没收回工作区的副本；systemd drop-in 指向工作区路径这一现实约束，又让人倾向于留一份。② 检测逻辑用**字符串全文包含**判断「调度存在」，没有区分**生效行**与**注释行**。
+- **最小修正**：① 工作区 4 个文件改为**薄壳**（零逻辑，只 `exec`/`runpy`/`require` 到 `$HARNESS_HOME` 真源，真源缺失即 exit 3，不静默 fallback 到副本）；保留薄壳是为让 systemd drop-in 的 `NODE_OPTIONS=--require` 路径不变 → 改真源即生效，**不必重启网关**。② T8 改为只扫描 crontab 的**生效行**（去空行、去 `#` 开头行）。③ 契约写进 `docs/WORKSPACE-INTEGRATION.md`（分工表 + 4 条纪律 + 自检命令）。
+- **预防规则**：① HARNESS 能力**先落 HARNESS**（git 化 + 自测）再在工作区挂薄壳；薄壳**禁止**出现业务判断/阈值/路径硬编码副本。② 「某调度源存在」的判定必须按**生效配置**解析，不能全文字符串匹配（注释/历史记录是最常见的假阳性源）。③ 任何**凭据类响应体**不得整段/截断写日志，只允许解析后的非敏感字段（如 `code/expire`）。④ 改完真源只跑**一次**薄壳链路自检（node 预加载 / bash verify / 2 条 pytest 自测），不整批重测。
+- **适用条件**：任务类型＝守护型部署的能力并入单一代码库｜环境＝工作区 + 独立 HARNESS 仓库 + systemd user timer + crontab 混合调度｜失败机制＝两份实现漂移 + 配置文本误判。不适用于：容器无 systemd 环境；单仓无副本场景（无并入问题）。
+- **反僵化说明**：本条**不要求**删除工作区历史路径（多处调用点依赖），薄壳是刻意选择；也**不禁止**在工作区快速写脚本——只是当它要成为常驻能力时，必须收编进 HARNESS 并把工作区改成薄壳。若日后 HARNESS 目录结构大改，薄壳需同步更新指向（契约文档已写明一对一关系）。
+- **验证状态**：已验证 —— 薄壳 4 条链路实测通过（node → `open.feishu.cn -> 98.96.242.53 probe ok`；元看门狗自测 9/9；停手上报策略自测 6/6）；HARNESS 全量 selftest **PASS=66 FAIL=0**；生产自检 20 项 0 异常，T8 由 warn 修正为 ok；已提交 `a331744` + tag `v2.3.1` 并 `git ls-remote` 双向校验。
