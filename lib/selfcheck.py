@@ -331,7 +331,10 @@ def check_suspend():
 def check_double_schedule():
     """T8：escalate 被 cron 和 systemd 同时调度 = 重复上报"""
     cron = run(["crontab", "-l"], timeout=10) or ""
-    in_cron = "harness_escalate.py" in cron
+    # 只看**生效**的 crontab 行：注释行里提到 harness_escalate.py 不算调度（2026-12-10 修误报）
+    active_cron = [ln for ln in cron.splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")]
+    in_cron = any("harness_escalate.py" in ln for ln in active_cron)
     in_systemd = any(("harness_escalate" in f or "harness-escalate" in f or "sta100-escalate" in f)
                       for f in os.listdir(SYSTEMD_USER_DIR)) \
         if os.path.isdir(SYSTEMD_USER_DIR) else False
